@@ -1,0 +1,81 @@
+client:
+  name: basic
+  file-system: device-agnostic
+tools: {}
+targets:
+  "CalendarSync-arm64-apple-macosx15.0-debug.exe": ["<CalendarSync-arm64-apple-macosx15.0-debug.exe>"]
+  "CalendarSync-arm64-apple-macosx15.0-debug.module": ["<CalendarSync-arm64-apple-macosx15.0-debug.module>"]
+  "PackageStructure": ["<PackageStructure>"]
+  "main": ["<CalendarSync-arm64-apple-macosx15.0-debug.exe>","<CalendarSync-arm64-apple-macosx15.0-debug.module>"]
+  "test": ["<CalendarSync-arm64-apple-macosx15.0-debug.exe>","<CalendarSync-arm64-apple-macosx15.0-debug.module>"]
+default: "main"
+nodes:
+  "/Users/tali/projects/calendar-sync/Sources/":
+    is-directory-structure: true
+    content-exclusion-patterns: [".git",".build"]
+  "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync":
+    is-mutated: true
+commands:
+  "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync-entitlement.plist":
+    tool: write-auxiliary-file
+    inputs: ["<entitlement-plist>","<com.apple.security.get-task-allow>"]
+    outputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync-entitlement.plist"]
+    description: "Write auxiliary file /Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync-entitlement.plist"
+
+  "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/sources":
+    tool: write-auxiliary-file
+    inputs: ["<sources-file-list>","/Users/tali/projects/calendar-sync/Sources/App.swift","/Users/tali/projects/calendar-sync/Sources/AppDelegate.swift","/Users/tali/projects/calendar-sync/Sources/GoogleAuthManager.swift","/Users/tali/projects/calendar-sync/Sources/GoogleCalendarAPI.swift","/Users/tali/projects/calendar-sync/Sources/SyncManager.swift"]
+    outputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/sources"]
+    description: "Write auxiliary file /Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/sources"
+
+  "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.product/Objects.LinkFileList":
+    tool: write-auxiliary-file
+    inputs: ["<link-file-list>","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager.swift.o"]
+    outputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.product/Objects.LinkFileList"]
+    description: "Write auxiliary file /Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.product/Objects.LinkFileList"
+
+  "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/swift-version--1AB21518FC5DEDBE.txt":
+    tool: write-auxiliary-file
+    inputs: ["<swift-get-version>","/Library/Developer/CommandLineTools/usr/bin/swiftc"]
+    outputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/swift-version--1AB21518FC5DEDBE.txt"]
+    always-out-of-date: "true"
+    description: "Write auxiliary file /Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/swift-version--1AB21518FC5DEDBE.txt"
+
+  "<CalendarSync-arm64-apple-macosx15.0-debug.exe>":
+    tool: phony
+    inputs: ["<CalendarSync-arm64-apple-macosx15.0-debug.exe-CodeSigning>"]
+    outputs: ["<CalendarSync-arm64-apple-macosx15.0-debug.exe>"]
+
+  "<CalendarSync-arm64-apple-macosx15.0-debug.module>":
+    tool: phony
+    inputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/Modules/CalendarSync.swiftmodule"]
+    outputs: ["<CalendarSync-arm64-apple-macosx15.0-debug.module>"]
+
+  "C.CalendarSync-arm64-apple-macosx15.0-debug.exe":
+    tool: shell
+    inputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.product/Objects.LinkFileList"]
+    outputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync"]
+    description: "Linking ./.build/arm64-apple-macosx/debug/CalendarSync"
+    args: ["/Library/Developer/CommandLineTools/usr/bin/swiftc","-L","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug","-o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync","-module-name","CalendarSync","-Xlinker","-no_warn_duplicate_libraries","-emit-executable","-Xlinker","-alias","-Xlinker","_CalendarSync_main","-Xlinker","_main","-Xlinker","-rpath","-Xlinker","@loader_path","@/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.product/Objects.LinkFileList","-target","arm64-apple-macosx13.0","-framework","AppKit","-framework","EventKit","-Xlinker","-add_ast_path","-Xlinker","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/Modules/CalendarSync.swiftmodule","-F","/Library/Developer/CommandLineTools/Library/Developer/Frameworks","-sdk","/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk","-g","-Xlinker","-rpath","-Xlinker","/Library/Developer/CommandLineTools/Library/Developer/Frameworks"]
+
+  "C.CalendarSync-arm64-apple-macosx15.0-debug.exe-entitlements":
+    tool: shell
+    inputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync-entitlement.plist"]
+    outputs: ["<CalendarSync-arm64-apple-macosx15.0-debug.exe-CodeSigning>"]
+    description: "Applying debug entitlements to ./.build/arm64-apple-macosx/debug/CalendarSync"
+    args: ["codesign","--force","--sign","-","--entitlements","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync-entitlement.plist","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync"]
+
+  "C.CalendarSync-arm64-apple-macosx15.0-debug.module":
+    tool: shell
+    inputs: ["/Users/tali/projects/calendar-sync/Sources/App.swift","/Users/tali/projects/calendar-sync/Sources/AppDelegate.swift","/Users/tali/projects/calendar-sync/Sources/GoogleAuthManager.swift","/Users/tali/projects/calendar-sync/Sources/GoogleCalendarAPI.swift","/Users/tali/projects/calendar-sync/Sources/SyncManager.swift","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/swift-version--1AB21518FC5DEDBE.txt","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/sources"]
+    outputs: ["/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager.swift.o","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/Modules/CalendarSync.swiftmodule"]
+    description: "Compiling Swift Module 'CalendarSync' (5 sources)"
+    args: ["/Library/Developer/CommandLineTools/usr/bin/swiftc","-module-name","CalendarSync","-emit-dependencies","-emit-module","-emit-module-path","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/Modules/CalendarSync.swiftmodule","-output-file-map","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/output-file-map.json","-incremental","-c","@/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/sources","-I","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/Modules","-target","arm64-apple-macosx13.0","-enable-batch-mode","-index-store-path","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/index/store","-Onone","-enable-testing","-j10","-DSWIFT_PACKAGE","-DDEBUG","-module-cache-path","/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/ModuleCache","-parseable-output","-Xfrontend","-entry-point-function-name","-Xfrontend","CalendarSync_main","-color-diagnostics","-swift-version","5","-F","/Library/Developer/CommandLineTools/Library/Developer/Frameworks","-sdk","/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk","-g","-Xcc","-isysroot","-Xcc","/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk","-Xcc","-fPIC","-Xcc","-g","-package-name","calendar_sync"]
+
+  "PackageStructure":
+    tool: package-structure-tool
+    inputs: ["/Users/tali/projects/calendar-sync/Sources/","/Users/tali/projects/calendar-sync/Package.swift","/Users/tali/projects/calendar-sync/Package.resolved"]
+    outputs: ["<PackageStructure>"]
+    description: "Planning build"
+    allow-missing-inputs: true
+

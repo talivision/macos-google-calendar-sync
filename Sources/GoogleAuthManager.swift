@@ -1,0 +1,330 @@
+import Foundation
+import AppKit
+
+/// Handles Google OAuth2 authentication for Calendar API
+class GoogleAuthManager {
+    private let clientId: String
+    private let clientSecret: String
+    private let redirectUri = "http://localhost:8085/callback"
+    private let scope = "https://www.googleapis.com/auth/calendar"
+    private let tokenFile: URL
+
+    private(set) var accessToken: String?
+    private var refreshToken: String?
+    private var tokenExpiry: Date?
+
+    struct TokenResponse: Codable {
+        let access_token: String
+        let refresh_token: String?
+        let expires_in: Int
+        let token_type: String
+    }
+
+    struct StoredTokens: Codable {
+        let accessToken: String
+        let refreshToken: String
+        let expiry: Date
+    }
+
+    init() {
+        // Load credentials from config file or use defaults
+        let configDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("CalendarSync")
+        try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+
+        tokenFile = configDir.appendingPathComponent("google_tokens.json")
+        let credentialsFile = configDir.appendingPathComponent("google_credentials.json")
+
+        // Try to load credentials from file
+        if let data = try? Data(contentsOf: credentialsFile),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let installed = json["installed"] as? [String: Any] ?? json["web"] as? [String: Any],
+           let id = installed["client_id"] as? String,
+           let secret = installed["client_secret"] as? String {
+            self.clientId = id
+            self.clientSecret = secret
+        } else {
+            // Placeholder - user needs to provide credentials
+            self.clientId = ""
+            self.clientSecret = ""
+        }
+
+        loadTokens()
+    }
+
+    var isAuthenticated: Bool {
+        if let expiry = tokenExpiry, let _ = accessToken {
+            return Date() < expiry || refreshToken != nil
+        }
+        return refreshToken != nil
+    }
+
+    var needsCredentials: Bool {
+        return clientId.isEmpty || clientSecret.isEmpty
+    }
+
+    func authenticate() async -> Bool {
+        if needsCredentials {
+            await MainActor.run {
+                showCredentialsDialog()
+            }
+            return false
+        }
+
+        // Check if we can refresh existing token
+        if let _ = refreshToken, await refreshAccessToken() {
+            return true
+        }
+
+        // Start OAuth flow
+        return await performOAuthFlow()
+    }
+
+    private func performOAuthFlow() async -> Bool {
+        let state = UUID().uuidString
+
+        var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
+        components.queryItems = [
+            URLQueryItem(name: "client_id", value: clientId),
+            URLQueryItem(name: "redirect_uri", value: redirectUri),
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "scope", value: scope),
+            URLQueryItem(name: "access_type", value: "offline"),
+            URLQueryItem(name: "prompt", value: "consent"),
+            URLQueryItem(name: "state", value: state)
+        ]
+
+        guard let authUrl = components.url else { return false }
+
+        // Start local server to receive callback
+        return await withCheckedContinuation { continuation in
+            startLocalServer { [weak self] code in
+                guard let self = self, let code = code else {
+                    continuation.resume(returning: false)
+                    return
+                }
+
+                Task {
+                    let success = await self.exchangeCodeForTokens(code)
+                    continuation.resume(returning: success)
+                }
+            }
+
+            // Open browser for authentication
+            NSWorkspace.shared.open(authUrl)
+        }
+    }
+
+    private func startLocalServer(completion: @escaping (String?) -> Void) {
+        DispatchQueue.global().async {
+            let server = LocalAuthServer(port: 8085)
+            server.start { code in
+                completion(code)
+            }
+        }
+    }
+
+    private func exchangeCodeForTokens(_ code: String) async -> Bool {
+        var request = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        let body = [
+            "client_id": clientId,
+            "client_secret": clientSecret,
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirectUri
+        ].map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!)" }
+            .joined(separator: "&")
+
+        request.httpBody = body.data(using: .utf8)
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            let response = try JSONDecoder().decode(TokenResponse.self, from: data)
+
+            accessToken = response.access_token
+            refreshToken = response.refresh_token ?? refreshToken
+            tokenExpiry = Date().addingTimeInterval(TimeInterval(response.expires_in - 60))
+
+            saveTokens()
+            return true
+        } catch {
+            print("Token exchange failed: \(error)")
+            return false
+        }
+    }
+
+    private func refreshAccessToken() async -> Bool {
+        guard let refreshToken = refreshToken else { return false }
+
+        var request = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        let body = [
+            "client_id": clientId,
+            "client_secret": clientSecret,
+            "refresh_token": refreshToken,
+            "grant_type": "refresh_token"
+        ].map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)!)" }
+            .joined(separator: "&")
+
+        request.httpBody = body.data(using: .utf8)
+
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            let response = try JSONDecoder().decode(TokenResponse.self, from: data)
+
+            accessToken = response.access_token
+            tokenExpiry = Date().addingTimeInterval(TimeInterval(response.expires_in - 60))
+
+            saveTokens()
+            return true
+        } catch {
+            print("Token refresh failed: \(error)")
+            return false
+        }
+    }
+
+    func ensureValidToken() async -> Bool {
+        if let expiry = tokenExpiry, Date() < expiry, accessToken != nil {
+            return true
+        }
+        return await refreshAccessToken()
+    }
+
+    private func loadTokens() {
+        guard let data = try? Data(contentsOf: tokenFile),
+              let tokens = try? JSONDecoder().decode(StoredTokens.self, from: data) else {
+            return
+        }
+
+        accessToken = tokens.accessToken
+        refreshToken = tokens.refreshToken
+        tokenExpiry = tokens.expiry
+    }
+
+    private func saveTokens() {
+        guard let accessToken = accessToken, let refreshToken = refreshToken, let expiry = tokenExpiry else { return }
+
+        let tokens = StoredTokens(accessToken: accessToken, refreshToken: refreshToken, expiry: expiry)
+        if let data = try? JSONEncoder().encode(tokens) {
+            try? data.write(to: tokenFile)
+        }
+    }
+
+    private func showCredentialsDialog() {
+        let alert = NSAlert()
+        alert.messageText = "Google API Credentials Required"
+        alert.informativeText = """
+        To use Google Calendar sync, you need to:
+
+        1. Go to console.cloud.google.com
+        2. Create a project and enable Calendar API
+        3. Create OAuth 2.0 credentials (Desktop app)
+        4. Download the JSON file
+        5. Save it to:
+           ~/Library/Application Support/CalendarSync/google_credentials.json
+
+        Then try connecting again.
+        """
+        alert.addButton(withTitle: "Open Google Console")
+        alert.addButton(withTitle: "OK")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            NSWorkspace.shared.open(URL(string: "https://console.cloud.google.com/apis/credentials")!)
+        }
+    }
+
+    func disconnect() {
+        accessToken = nil
+        refreshToken = nil
+        tokenExpiry = nil
+        try? FileManager.default.removeItem(at: tokenFile)
+    }
+}
+
+/// Simple local HTTP server to receive OAuth callback
+class LocalAuthServer {
+    private let port: UInt16
+    private var serverSocket: Int32 = -1
+
+    init(port: UInt16) {
+        self.port = port
+    }
+
+    func start(completion: @escaping (String?) -> Void) {
+        serverSocket = socket(AF_INET, SOCK_STREAM, 0)
+        guard serverSocket >= 0 else {
+            completion(nil)
+            return
+        }
+
+        var reuse: Int32 = 1
+        setsockopt(serverSocket, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(serverSocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        guard bindResult >= 0 else {
+            close(serverSocket)
+            completion(nil)
+            return
+        }
+
+        listen(serverSocket, 1)
+
+        // Accept one connection
+        var clientAddr = sockaddr_in()
+        var clientAddrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let clientSocket = withUnsafeMutablePointer(to: &clientAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                accept(serverSocket, $0, &clientAddrLen)
+            }
+        }
+
+        guard clientSocket >= 0 else {
+            close(serverSocket)
+            completion(nil)
+            return
+        }
+
+        // Read request
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let bytesRead = read(clientSocket, &buffer, buffer.count)
+
+        var code: String?
+        if bytesRead > 0 {
+            let request = String(bytes: buffer[0..<bytesRead], encoding: .utf8) ?? ""
+            // Parse code from: GET /callback?code=xxx&state=yyy HTTP/1.1
+            if let range = request.range(of: "code="),
+               let endRange = request[range.upperBound...].range(of: "&") ?? request[range.upperBound...].range(of: " ") {
+                code = String(request[range.upperBound..<endRange.lowerBound])
+            }
+        }
+
+        // Send response
+        let response = """
+        HTTP/1.1 200 OK\r
+        Content-Type: text/html\r
+        \r
+        <html><body><h1>Authentication successful!</h1><p>You can close this window.</p><script>window.close()</script></body></html>
+        """
+        _ = response.withCString { write(clientSocket, $0, strlen($0)) }
+
+        close(clientSocket)
+        close(serverSocket)
+
+        completion(code)
+    }
+}

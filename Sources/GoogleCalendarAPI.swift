@@ -1,0 +1,234 @@
+import Foundation
+
+/// Google Calendar API client
+class GoogleCalendarAPI {
+    private let authManager: GoogleAuthManager
+    private let baseUrl = "https://www.googleapis.com/calendar/v3"
+
+    init(authManager: GoogleAuthManager) {
+        self.authManager = authManager
+    }
+
+    // MARK: - Data Models
+
+    struct CalendarList: Codable {
+        let items: [Calendar]?
+    }
+
+    struct Calendar: Codable {
+        let id: String
+        let summary: String
+        let primary: Bool?
+    }
+
+    struct EventList: Codable {
+        let items: [Event]?
+        let nextPageToken: String?
+        let nextSyncToken: String?
+    }
+
+    struct Event: Codable {
+        let id: String?
+        let summary: String?
+        let description: String?
+        let location: String?
+        let start: EventDateTime?
+        let end: EventDateTime?
+        let status: String?
+        let created: String?
+        let updated: String?
+        let iCalUID: String?
+
+        init(id: String? = nil, summary: String?, description: String? = nil, location: String? = nil,
+             start: EventDateTime?, end: EventDateTime?, status: String? = nil) {
+            self.id = id
+            self.summary = summary
+            self.description = description
+            self.location = location
+            self.start = start
+            self.end = end
+            self.status = status
+            self.created = nil
+            self.updated = nil
+            self.iCalUID = nil
+        }
+    }
+
+    struct EventDateTime: Codable {
+        let dateTime: String?
+        let date: String?
+        let timeZone: String?
+
+        init(dateTime: String? = nil, date: String? = nil, timeZone: String? = nil) {
+            self.dateTime = dateTime
+            self.date = date
+            self.timeZone = timeZone
+        }
+    }
+
+    // MARK: - API Methods
+
+    func listCalendars() async throws -> [Calendar] {
+        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
+            throw APIError.notAuthenticated
+        }
+
+        var request = URLRequest(url: URL(string: "\(baseUrl)/users/me/calendarList")!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try checkResponse(response, data: data)
+
+        let result = try JSONDecoder().decode(CalendarList.self, from: data)
+        return result.items ?? []
+    }
+
+    func getPrimaryCalendarId() async throws -> String {
+        let calendars = try await listCalendars()
+        if let primary = calendars.first(where: { $0.primary == true }) {
+            return primary.id
+        }
+        throw APIError.noPrimaryCalendar
+    }
+
+    func listEvents(calendarId: String, from: Date, to: Date) async throws -> [Event] {
+        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
+            throw APIError.notAuthenticated
+        }
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+
+        var components = URLComponents(string: "\(baseUrl)/calendars/\(calendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events")!
+        components.queryItems = [
+            URLQueryItem(name: "timeMin", value: formatter.string(from: from)),
+            URLQueryItem(name: "timeMax", value: formatter.string(from: to)),
+            URLQueryItem(name: "singleEvents", value: "true"),
+            URLQueryItem(name: "maxResults", value: "2500")
+        ]
+
+        var request = URLRequest(url: components.url!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try checkResponse(response, data: data)
+
+        let result = try JSONDecoder().decode(EventList.self, from: data)
+        return result.items ?? []
+    }
+
+    /// Create a new calendar in Google Calendar
+    func createCalendar(summary: String) async throws -> Calendar {
+        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
+            throw APIError.notAuthenticated
+        }
+
+        let url = URL(string: "\(baseUrl)/calendars")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let body = ["summary": summary]
+        request.httpBody = try JSONEncoder().encode(body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try checkResponse(response, data: data)
+
+        return try JSONDecoder().decode(Calendar.self, from: data)
+    }
+
+    func createEvent(calendarId: String, event: Event) async throws -> Event {
+        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
+            throw APIError.notAuthenticated
+        }
+
+        let url = URL(string: "\(baseUrl)/calendars/\(calendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let encoder = JSONEncoder()
+        request.httpBody = try encoder.encode(event)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try checkResponse(response, data: data)
+
+        return try JSONDecoder().decode(Event.self, from: data)
+    }
+
+    /// Move an event from one calendar to another
+    func moveEvent(fromCalendarId: String, eventId: String, toCalendarId: String) async throws -> Event {
+        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
+            throw APIError.notAuthenticated
+        }
+
+        var components = URLComponents(string: "\(baseUrl)/calendars/\(fromCalendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events/\(eventId)/move")!
+        components.queryItems = [
+            URLQueryItem(name: "destination", value: toCalendarId)
+        ]
+
+        var request = URLRequest(url: components.url!)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try checkResponse(response, data: data)
+
+        return try JSONDecoder().decode(Event.self, from: data)
+    }
+
+    /// Delete an event from Google Calendar.
+    /// Used only for events that originated from iCloud and were synced to Google.
+    func deleteEvent(calendarId: String, eventId: String) async throws {
+        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
+            throw APIError.notAuthenticated
+        }
+
+        let url = URL(string: "\(baseUrl)/calendars/\(calendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events/\(eventId)")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+
+        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 204 && httpResponse.statusCode != 410 {
+            // 410 Gone is acceptable - event already deleted
+            try checkResponse(response, data: data)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func checkResponse(_ response: URLResponse, data: Data) throws {
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw APIError.invalidResponse
+        }
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown error"
+            throw APIError.httpError(statusCode: httpResponse.statusCode, message: errorMessage)
+        }
+    }
+
+    enum APIError: LocalizedError {
+        case notAuthenticated
+        case noPrimaryCalendar
+        case invalidResponse
+        case httpError(statusCode: Int, message: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notAuthenticated:
+                return "Not authenticated with Google"
+            case .noPrimaryCalendar:
+                return "No primary calendar found"
+            case .invalidResponse:
+                return "Invalid response from server"
+            case .httpError(let code, let message):
+                return "HTTP \(code): \(message)"
+            }
+        }
+    }
+}

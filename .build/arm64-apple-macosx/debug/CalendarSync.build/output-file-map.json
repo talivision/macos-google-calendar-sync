@@ -1,0 +1,35 @@
+{
+  "": {
+    "swift-dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/master.swiftdeps"
+  },
+  "/Users/tali/projects/calendar-sync/Sources/App.swift": {
+    "dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App.d",
+    "object": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App.swift.o",
+    "swiftmodule": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App~partial.swiftmodule",
+    "swift-dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/App.swiftdeps"
+  },
+  "/Users/tali/projects/calendar-sync/Sources/AppDelegate.swift": {
+    "dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate.d",
+    "object": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate.swift.o",
+    "swiftmodule": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate~partial.swiftmodule",
+    "swift-dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/AppDelegate.swiftdeps"
+  },
+  "/Users/tali/projects/calendar-sync/Sources/GoogleAuthManager.swift": {
+    "dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager.d",
+    "object": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager.swift.o",
+    "swiftmodule": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager~partial.swiftmodule",
+    "swift-dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleAuthManager.swiftdeps"
+  },
+  "/Users/tali/projects/calendar-sync/Sources/GoogleCalendarAPI.swift": {
+    "dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI.d",
+    "object": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI.swift.o",
+    "swiftmodule": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI~partial.swiftmodule",
+    "swift-dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/GoogleCalendarAPI.swiftdeps"
+  },
+  "/Users/tali/projects/calendar-sync/Sources/SyncManager.swift": {
+    "dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager.d",
+    "object": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager.swift.o",
+    "swiftmodule": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager~partial.swiftmodule",
+    "swift-dependencies": "/Users/tali/projects/calendar-sync/.build/arm64-apple-macosx/debug/CalendarSync.build/SyncManager.swiftdeps"
+  }
+}
