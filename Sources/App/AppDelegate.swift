@@ -1,6 +1,7 @@
 import AppKit
 import EventKit
 import ObjectiveC
+import ServiceManagement
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
@@ -28,7 +29,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Request calendar access on launch
         Task {
-            await syncManager.requestCalendarAccess()
+            _ = await syncManager.requestCalendarAccess()
             await MainActor.run {
                 updateStatus()
                 // Start auto-sync timer if enabled and configured
@@ -107,12 +108,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        // Launch at Login
+        let launchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin(_:)), keyEquivalent: "")
+        launchAtLoginItem.target = self
+        launchAtLoginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.addItem(launchAtLoginItem)
+
         // Quit
         let quitItem = NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    @objc private func toggleLaunchAtLogin(_ sender: NSMenuItem) {
+        do {
+            if SMAppService.mainApp.status == .enabled {
+                try SMAppService.mainApp.unregister()
+                sender.state = .off
+            } else {
+                try SMAppService.mainApp.register()
+                sender.state = .on
+            }
+        } catch {
+            showAlert(title: "Failed to Update Login Item", message: error.localizedDescription)
+        }
     }
 
     private func updateStatus() {
@@ -166,7 +187,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Refresh calendar list
         Task {
-            await syncManager.refreshGoogleCalendars()
+            _ = await syncManager.refreshGoogleCalendars()
             await MainActor.run {
                 showGoogleCalendarPicker()
             }

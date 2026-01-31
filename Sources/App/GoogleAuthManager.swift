@@ -1,17 +1,23 @@
 import Foundation
 import AppKit
+import CalendarSyncCore
 
 /// Handles Google OAuth2 authentication for Calendar API
 class GoogleAuthManager {
+    /// Port for OAuth callback server
+    static let oauthCallbackPort: UInt16 = 8085
+
     private let clientId: String
     private let clientSecret: String
-    private let redirectUri = "http://localhost:8085/callback"
+    private let redirectUri = "http://localhost:\(oauthCallbackPort)/callback"
     private let scope = "https://www.googleapis.com/auth/calendar"
-    private let tokenFile: URL
+    private let tokenFile: URL  // Legacy file location (for migration)
+    private let keychainAccount = "google_tokens"
 
     private(set) var accessToken: String?
     private var refreshToken: String?
     private var tokenExpiry: Date?
+    private var pendingOAuthState: String?
 
     struct TokenResponse: Codable {
         let access_token: String
@@ -82,6 +88,7 @@ class GoogleAuthManager {
 
     private func performOAuthFlow() async -> Bool {
         let state = UUID().uuidString
+        pendingOAuthState = state
 
         var components = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
         components.queryItems = [
@@ -98,14 +105,16 @@ class GoogleAuthManager {
 
         // Start local server to receive callback
         return await withCheckedContinuation { continuation in
-            startLocalServer { [weak self] code in
+            startLocalServer(expectedState: state) { [weak self] code in
                 guard let self = self, let code = code else {
+                    self?.pendingOAuthState = nil
                     continuation.resume(returning: false)
                     return
                 }
 
                 Task {
                     let success = await self.exchangeCodeForTokens(code)
+                    self.pendingOAuthState = nil
                     continuation.resume(returning: success)
                 }
             }
@@ -115,10 +124,10 @@ class GoogleAuthManager {
         }
     }
 
-    private func startLocalServer(completion: @escaping (String?) -> Void) {
+    private func startLocalServer(expectedState: String, completion: @escaping (String?) -> Void) {
         DispatchQueue.global().async {
-            let server = LocalAuthServer(port: 8085)
-            server.start { code in
+            let server = LocalAuthServer(port: Self.oauthCallbackPort)
+            server.start(expectedState: expectedState) { code in
                 completion(code)
             }
         }
@@ -151,7 +160,7 @@ class GoogleAuthManager {
             saveTokens()
             return true
         } catch {
-            print("Token exchange failed: \(error)")
+            logError("Token exchange failed: \(error)")
             return false
         }
     }
@@ -183,7 +192,7 @@ class GoogleAuthManager {
             saveTokens()
             return true
         } catch {
-            print("Token refresh failed: \(error)")
+            logError("Token refresh failed: \(error)")
             return false
         }
     }
@@ -196,14 +205,29 @@ class GoogleAuthManager {
     }
 
     private func loadTokens() {
-        guard let data = try? Data(contentsOf: tokenFile),
-              let tokens = try? JSONDecoder().decode(StoredTokens.self, from: data) else {
+        // Try to load from Keychain first
+        if let data = KeychainManager.load(account: keychainAccount),
+           let tokens = try? JSONDecoder().decode(StoredTokens.self, from: data) {
+            accessToken = tokens.accessToken
+            refreshToken = tokens.refreshToken
+            tokenExpiry = tokens.expiry
             return
         }
 
-        accessToken = tokens.accessToken
-        refreshToken = tokens.refreshToken
-        tokenExpiry = tokens.expiry
+        // Migration: try to load from old plaintext file
+        if let data = try? Data(contentsOf: tokenFile),
+           let tokens = try? JSONDecoder().decode(StoredTokens.self, from: data) {
+            accessToken = tokens.accessToken
+            refreshToken = tokens.refreshToken
+            tokenExpiry = tokens.expiry
+
+            // Migrate to Keychain
+            if KeychainManager.save(data: data, account: keychainAccount) {
+                // Successfully migrated - delete old plaintext file
+                try? FileManager.default.removeItem(at: tokenFile)
+                logInfo("Migrated OAuth tokens from file to Keychain")
+            }
+        }
     }
 
     private func saveTokens() {
@@ -211,7 +235,10 @@ class GoogleAuthManager {
 
         let tokens = StoredTokens(accessToken: accessToken, refreshToken: refreshToken, expiry: expiry)
         if let data = try? JSONEncoder().encode(tokens) {
-            try? data.write(to: tokenFile)
+            // Save to Keychain (secure storage)
+            if !KeychainManager.save(data: data, account: keychainAccount) {
+                logError("Failed to save tokens to Keychain")
+            }
         }
     }
 
@@ -242,6 +269,9 @@ class GoogleAuthManager {
         accessToken = nil
         refreshToken = nil
         tokenExpiry = nil
+        // Delete from Keychain
+        KeychainManager.delete(account: keychainAccount)
+        // Also delete old file if it exists (migration cleanup)
         try? FileManager.default.removeItem(at: tokenFile)
     }
 }
@@ -255,7 +285,7 @@ class LocalAuthServer {
         self.port = port
     }
 
-    func start(completion: @escaping (String?) -> Void) {
+    func start(expectedState: String, completion: @escaping (String?) -> Void) {
         serverSocket = socket(AF_INET, SOCK_STREAM, 0)
         guard serverSocket >= 0 else {
             completion(nil)
@@ -304,22 +334,40 @@ class LocalAuthServer {
         let bytesRead = read(clientSocket, &buffer, buffer.count)
 
         var code: String?
+        var stateValid = false
         if bytesRead > 0 {
             let request = String(bytes: buffer[0..<bytesRead], encoding: .utf8) ?? ""
             // Parse code from: GET /callback?code=xxx&state=yyy HTTP/1.1
-            if let range = request.range(of: "code="),
-               let endRange = request[range.upperBound...].range(of: "&") ?? request[range.upperBound...].range(of: " ") {
-                code = String(request[range.upperBound..<endRange.lowerBound])
+            if let codeRange = request.range(of: "code="),
+               let codeEndRange = request[codeRange.upperBound...].range(of: "&") ?? request[codeRange.upperBound...].range(of: " ") {
+                code = String(request[codeRange.upperBound..<codeEndRange.lowerBound])
+            }
+            // Parse and validate state parameter
+            if let stateRange = request.range(of: "state="),
+               let stateEndRange = request[stateRange.upperBound...].range(of: "&") ?? request[stateRange.upperBound...].range(of: " ") {
+                let receivedState = String(request[stateRange.upperBound..<stateEndRange.lowerBound])
+                stateValid = receivedState == expectedState
             }
         }
 
-        // Send response
-        let response = """
-        HTTP/1.1 200 OK\r
-        Content-Type: text/html\r
-        \r
-        <html><body><h1>Authentication successful!</h1><p>You can close this window.</p><script>window.close()</script></body></html>
-        """
+        // Send response based on state validation
+        let response: String
+        if stateValid && code != nil {
+            response = """
+            HTTP/1.1 200 OK\r
+            Content-Type: text/html\r
+            \r
+            <html><body><h1>Authentication successful!</h1><p>You can close this window.</p><script>window.close()</script></body></html>
+            """
+        } else {
+            response = """
+            HTTP/1.1 400 Bad Request\r
+            Content-Type: text/html\r
+            \r
+            <html><body><h1>Authentication failed</h1><p>Invalid state parameter. Please try again.</p></body></html>
+            """
+            code = nil  // Don't return the code if state is invalid
+        }
         _ = response.withCString { write(clientSocket, $0, strlen($0)) }
 
         close(clientSocket)

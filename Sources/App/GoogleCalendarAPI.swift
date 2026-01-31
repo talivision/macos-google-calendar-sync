@@ -2,6 +2,9 @@ import Foundation
 
 /// Google Calendar API client
 class GoogleCalendarAPI {
+    /// Maximum results per page for event listing
+    static let maxResultsPerPage = 2500
+
     private let authManager: GoogleAuthManager
     private let baseUrl = "https://www.googleapis.com/calendar/v3"
 
@@ -99,22 +102,33 @@ class GoogleCalendarAPI {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
 
-        var components = URLComponents(string: "\(baseUrl)/calendars/\(calendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events")!
-        components.queryItems = [
-            URLQueryItem(name: "timeMin", value: formatter.string(from: from)),
-            URLQueryItem(name: "timeMax", value: formatter.string(from: to)),
-            URLQueryItem(name: "singleEvents", value: "true"),
-            URLQueryItem(name: "maxResults", value: "2500")
-        ]
+        var allEvents: [Event] = []
+        var pageToken: String? = nil
 
-        var request = URLRequest(url: components.url!)
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        repeat {
+            var components = URLComponents(string: "\(baseUrl)/calendars/\(calendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events")!
+            components.queryItems = [
+                URLQueryItem(name: "timeMin", value: formatter.string(from: from)),
+                URLQueryItem(name: "timeMax", value: formatter.string(from: to)),
+                URLQueryItem(name: "singleEvents", value: "true"),
+                URLQueryItem(name: "maxResults", value: "\(Self.maxResultsPerPage)")
+            ]
+            if let token = pageToken {
+                components.queryItems?.append(URLQueryItem(name: "pageToken", value: token))
+            }
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try checkResponse(response, data: data)
+            var request = URLRequest(url: components.url!)
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let result = try JSONDecoder().decode(EventList.self, from: data)
-        return result.items ?? []
+            let (data, response) = try await URLSession.shared.data(for: request)
+            try checkResponse(response, data: data)
+
+            let result = try JSONDecoder().decode(EventList.self, from: data)
+            allEvents.append(contentsOf: result.items ?? [])
+            pageToken = result.nextPageToken
+        } while pageToken != nil
+
+        return allEvents
     }
 
     /// Create a new calendar in Google Calendar
