@@ -1,0 +1,18 @@
+# Build artifacts
+.build/
+dist/
+
+# Credentials (user-specific)
+credentials/
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
+
+# SwiftPM
+Package.resolved
