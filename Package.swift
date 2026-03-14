@@ -31,7 +31,7 @@ let package = Package(
         // Tests using Swift Testing framework
         .testTarget(
             name: "CalendarSyncTests",
-            dependencies: ["CalendarSyncCore"]
+            dependencies: ["CalendarSyncCore", "CalendarSync"]
         )
     ]
 )
