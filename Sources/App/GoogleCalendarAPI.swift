@@ -1,7 +1,8 @@
 import Foundation
+import CalendarSyncCore
 
 /// Google Calendar API client
-class GoogleCalendarAPI {
+class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
     /// Maximum results per page for event listing
     static let maxResultsPerPage = 2500
 
@@ -79,8 +80,9 @@ class GoogleCalendarAPI {
         var request = URLRequest(url: URL(string: "\(baseUrl)/users/me/calendarList")!)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try checkResponse(response, data: data)
+        let (data, _) = try await RetryUtility.withRetryHTTP {
+            try await URLSession.shared.data(for: request)
+        }
 
         let result = try JSONDecoder().decode(CalendarList.self, from: data)
         return result.items ?? []
@@ -120,8 +122,9 @@ class GoogleCalendarAPI {
             var request = URLRequest(url: components.url!)
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-            let (data, response) = try await URLSession.shared.data(for: request)
-            try checkResponse(response, data: data)
+            let (data, _) = try await RetryUtility.withRetryHTTP {
+                try await URLSession.shared.data(for: request)
+            }
 
             let result = try JSONDecoder().decode(EventList.self, from: data)
             allEvents.append(contentsOf: result.items ?? [])
@@ -146,8 +149,9 @@ class GoogleCalendarAPI {
         let body = ["summary": summary]
         request.httpBody = try JSONEncoder().encode(body)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try checkResponse(response, data: data)
+        let (data, _) = try await RetryUtility.withRetryHTTP {
+            try await URLSession.shared.data(for: request)
+        }
 
         return try JSONDecoder().decode(Calendar.self, from: data)
     }
@@ -166,8 +170,9 @@ class GoogleCalendarAPI {
         let encoder = JSONEncoder()
         request.httpBody = try encoder.encode(event)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try checkResponse(response, data: data)
+        let (data, _) = try await RetryUtility.withRetryHTTP {
+            try await URLSession.shared.data(for: request)
+        }
 
         return try JSONDecoder().decode(Event.self, from: data)
     }
@@ -187,8 +192,9 @@ class GoogleCalendarAPI {
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        try checkResponse(response, data: data)
+        let (data, _) = try await RetryUtility.withRetryHTTP {
+            try await URLSession.shared.data(for: request)
+        }
 
         return try JSONDecoder().decode(Event.self, from: data)
     }
@@ -205,26 +211,26 @@ class GoogleCalendarAPI {
         request.httpMethod = "DELETE"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        // Delete with retry, but accept 204 (success) and 410 (already deleted) as valid responses
+        try await RetryUtility.withRetry {
+            let (data, response) = try await URLSession.shared.data(for: request)
 
-        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode != 204 && httpResponse.statusCode != 410 {
-            // 410 Gone is acceptable - event already deleted
-            try checkResponse(response, data: data)
+            if let httpResponse = response as? HTTPURLResponse {
+                let statusCode = httpResponse.statusCode
+                // 204 No Content = success, 410 Gone = already deleted (both are acceptable)
+                if statusCode == 204 || statusCode == 410 {
+                    return
+                }
+                // For other non-success codes, throw an error for potential retry
+                if !(200...299).contains(statusCode) {
+                    let message = String(data: data, encoding: .utf8) ?? "Unknown error"
+                    throw HTTPError(statusCode: statusCode, message: message)
+                }
+            }
         }
     }
 
-    // MARK: - Helpers
-
-    private func checkResponse(_ response: URLResponse, data: Data) throws {
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw APIError.invalidResponse
-        }
-
-        guard (200...299).contains(httpResponse.statusCode) else {
-            let errorMessage = String(data: data, encoding: .utf8) ?? "Unknown error"
-            throw APIError.httpError(statusCode: httpResponse.statusCode, message: errorMessage)
-        }
-    }
+    // MARK: - Errors
 
     enum APIError: LocalizedError {
         case notAuthenticated

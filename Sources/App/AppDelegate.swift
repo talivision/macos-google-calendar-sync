@@ -2,6 +2,7 @@ import AppKit
 import EventKit
 import ObjectiveC
 import ServiceManagement
+import CalendarSyncCore
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
@@ -11,6 +12,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenuItem: NSMenuItem!
     private var autoSyncMenuItem: NSMenuItem!
     private var orphanMenuItem: NSMenuItem!
+    private var errorMenuItem: NSMenuItem!
+    private var hasErrorState: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Hide dock icon (menu bar only)
@@ -24,6 +27,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         syncManager = SyncManager()
+
+        // Set up error logging callback
+        Logger.shared.onError = { [weak self] message in
+            DispatchQueue.main.async {
+                self?.showErrorState(message: message)
+            }
+        }
 
         setupMenu()
 
@@ -56,6 +66,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         orphanMenuItem.target = self
         orphanMenuItem.isHidden = true
         menu.addItem(orphanMenuItem)
+
+        errorMenuItem = NSMenuItem(title: "", action: #selector(showErrorDetails), keyEquivalent: "")
+        errorMenuItem.target = self
+        errorMenuItem.isHidden = true
+        menu.addItem(errorMenuItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -105,6 +120,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let resetItem = NSMenuItem(title: "Reset Sync State...", action: #selector(resetSyncState), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
+
+        let viewLogsItem = NSMenuItem(title: "View Logs...", action: #selector(viewLogs), keyEquivalent: "l")
+        viewLogsItem.target = self
+        menu.addItem(viewLogsItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -195,7 +214,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showGoogleCalendarPicker() {
-        let calendars = syncManager.googleCalendars
+        let calendars = syncManager.selectableGoogleCalendars
 
         if calendars.isEmpty {
             showAlert(title: "No Calendars", message: "No Google calendars found.")
@@ -204,7 +223,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let alert = NSAlert()
         alert.messageText = "Select Google Calendars"
-        alert.informativeText = "Choose which Google calendars to sync.\nEvents will be synced to a 'Google' calendar in iCloud."
+        alert.informativeText = "Choose which Google calendars to sync.\nEvents will be synced to the 'Google Sync' calendar in iCloud."
 
         // Create scrollable view with checkboxes
         let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
@@ -375,10 +394,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let result = await syncManager.performSync()
             await MainActor.run {
                 updateLastSync()
-                if let button = statusItem.button {
-                    button.image = NSImage(systemSymbolName: "calendar.badge.checkmark", accessibilityDescription: "Calendar Sync")
-                }
-                if case .failure(let error) = result {
+                switch result {
+                case .success:
+                    clearErrorState()
+                case .failure(let error):
                     showAlert(title: "Sync Failed", message: error.localizedDescription)
                 }
             }
@@ -527,5 +546,65 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.messageText = title
         alert.informativeText = message
         alert.runModal()
+    }
+
+    // MARK: - Error State & Logging
+
+    private func showErrorState(message: String) {
+        hasErrorState = true
+
+        // Update icon to show error
+        if let button = statusItem.button {
+            button.image = NSImage(systemSymbolName: "calendar.badge.exclamationmark", accessibilityDescription: "Calendar Sync - Error")
+        }
+
+        // Show error in menu
+        errorMenuItem.title = "⚠️ Error: \(String(message.prefix(40)))\(message.count > 40 ? "..." : "")"
+        errorMenuItem.isHidden = false
+    }
+
+    private func clearErrorState() {
+        hasErrorState = false
+        Logger.shared.clearErrorState()
+        errorMenuItem.isHidden = true
+
+        // Restore normal icon (only if not syncing)
+        if let button = statusItem.button {
+            if syncManager.isConfigured {
+                button.image = NSImage(systemSymbolName: "calendar.badge.checkmark", accessibilityDescription: "Calendar Sync - Ready")
+            } else {
+                button.image = NSImage(systemSymbolName: "calendar.badge.clock", accessibilityDescription: "Calendar Sync")
+            }
+        }
+    }
+
+    @objc private func showErrorDetails() {
+        let alert = NSAlert()
+        alert.messageText = "Sync Error"
+        alert.informativeText = Logger.shared.lastErrorMessage ?? "An error occurred during sync."
+
+        if let errorTime = Logger.shared.lastErrorTime {
+            let formatter = DateFormatter()
+            formatter.timeStyle = .short
+            formatter.dateStyle = .short
+            alert.informativeText += "\n\nOccurred: \(formatter.string(from: errorTime))"
+        }
+
+        alert.informativeText += "\n\nLogs are stored at:\n\(Logger.shared.logDirectoryPath)"
+
+        alert.addButton(withTitle: "View Logs")
+        alert.addButton(withTitle: "Dismiss")
+        alert.alertStyle = .warning
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            viewLogs()
+        }
+
+        clearErrorState()
+    }
+
+    @objc private func viewLogs() {
+        let logPath = Logger.shared.logDirectoryPath
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: logPath)
     }
 }

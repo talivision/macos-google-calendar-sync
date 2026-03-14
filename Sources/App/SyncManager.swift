@@ -12,19 +12,24 @@ import CalendarSyncCore
 ///
 /// This ensures we can never accidentally modify or delete user's original events.
 class SyncManager {
+    private struct GoogleSourceEvent {
+        var sourceCalendarId: String
+        var event: GoogleCalendarAPI.Event
+    }
+
     // Sync window configuration
     private static let syncWindowPastYears = -1
     private static let syncWindowFutureYears = 2
 
-    private let eventStore = EKEventStore()
-    private let googleAuth = GoogleAuthManager()
-    private lazy var googleAPI = GoogleCalendarAPI(authManager: googleAuth)
+    private let calendarStore: any CalendarStoreProtocol
+    private let googleAuth: GoogleAuthManagerProtocol
+    private let googleAPI: GoogleCalendarAPIProtocol
 
     // Calendar names for sync destinations
     private let icloudSyncCalendarName = "Google Sync"  // In iCloud, receives Google events
     private let googleSyncCalendarName = "iCloud Sync"  // In Google, receives iCloud events
 
-    private(set) var selectedICloudCalendars: [EKCalendar] = []
+    private var selectedICloudCalendarIds: [String] = []
     private(set) var syncAllICloudCalendars: Bool = false
     private var allGoogleCalendarIds: [String] = []
     private(set) var selectedGoogleCalendarIds: [String] = []
@@ -32,25 +37,58 @@ class SyncManager {
     private(set) var googleCalendars: [GoogleCalendarAPI.Calendar] = []
 
     // Dedicated sync destination calendars
-    private var icloudSyncCalendar: EKCalendar?        // "Google Sync" in iCloud
-    private var googleSyncCalendarId: String?          // "iCloud Sync" in Google
+    private var icloudSyncCalendar: (any CalendarProtocol)?  // "Google Sync" in iCloud
+    private var googleSyncCalendarId: String?                // "iCloud Sync" in Google
 
     var syncInterval: Int = 30
     var autoSyncEnabled: Bool = true  // Default to ON
 
     // Orphaned events detected during sync (not auto-deleted)
-    private(set) var orphanedICloudEvents: [EKEvent] = []
+    private var orphanedICloudMirrorEvents: [any CalendarEventProtocol] = []
+    var orphanedICloudEvents: [EKEvent] {
+        orphanedICloudMirrorEvents.compactMap { ($0 as? EventKitCalendarEvent)?.wrapped }
+    }
+    var orphanedICloudEventIds: [String] {
+        orphanedICloudMirrorEvents.compactMap(\.eventIdentifier)
+    }
     private(set) var orphanedGoogleEvents: [(id: String, title: String)] = []
-    var orphanCount: Int { orphanedICloudEvents.count + orphanedGoogleEvents.count }
+    var orphanCount: Int { orphanedICloudMirrorEvents.count + orphanedGoogleEvents.count }
 
     private let syncStateFile: URL
+    private let settingsFile: URL
     private var syncedEvents: SyncState = SyncState()
 
-    init() {
+    var selectedICloudCalendars: [EKCalendar] {
+        activeICloudCalendars().compactMap { ($0 as? EventKitCalendar)?.wrapped }
+    }
+
+    /// Initialize SyncManager with optional dependency injection for testing
+    init(
+        eventStore: EKEventStore? = nil,
+        calendarStore: (any CalendarStoreProtocol)? = nil,
+        googleAuth: GoogleAuthManagerProtocol? = nil,
+        googleAPI: GoogleCalendarAPIProtocol? = nil,
+        syncStateFile: URL? = nil,
+        settingsFile: URL? = nil
+    ) {
+        self.calendarStore = calendarStore ?? EventKitCalendarStore(eventStore: eventStore ?? EKEventStore())
+
+        let auth = googleAuth ?? GoogleAuthManager()
+        self.googleAuth = auth
+
+        if let googleAPI {
+            self.googleAPI = googleAPI
+        } else if let realAuth = auth as? GoogleAuthManager {
+            self.googleAPI = GoogleCalendarAPI(authManager: realAuth)
+        } else {
+            fatalError("googleAPI must be provided when using a custom GoogleAuthManagerProtocol")
+        }
+
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let syncDir = appSupport.appendingPathComponent("CalendarSync")
         try? FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
-        syncStateFile = syncDir.appendingPathComponent("sync_state.json")
+        self.syncStateFile = syncStateFile ?? syncDir.appendingPathComponent("sync_state.json")
+        self.settingsFile = settingsFile ?? syncDir.appendingPathComponent("settings.json")
 
         loadSyncState()
         loadSettings()
@@ -59,28 +97,30 @@ class SyncManager {
     // MARK: - Configuration State
 
     var hasGoogleAuth: Bool {
-        return googleAuth.isAuthenticated
+        googleAuth.isAuthenticated
     }
 
     var isConfigured: Bool {
-        let hasICloudCalendars = syncAllICloudCalendars || !selectedICloudCalendars.isEmpty
+        let hasICloudCalendars = syncAllICloudCalendars || !selectedICloudCalendarIds.isEmpty
         let hasGoogleCalendars = syncAllGoogleCalendars || !selectedGoogleCalendarIds.isEmpty
         return hasGoogleAuth && hasICloudCalendars && hasGoogleCalendars && !allGoogleCalendarIds.isEmpty
     }
 
     var googleCalendarsConfigured: Bool {
-        return !allGoogleCalendarIds.isEmpty
+        !allGoogleCalendarIds.isEmpty
+    }
+
+    var selectableGoogleCalendars: [GoogleCalendarAPI.Calendar] {
+        googleCalendars.filter { $0.id != googleSyncCalendarId && $0.summary != googleSyncCalendarName }
     }
 
     func getActiveGoogleCalendarIds() -> [String] {
-        if syncAllGoogleCalendars {
-            return allGoogleCalendarIds
-        }
-        return selectedGoogleCalendarIds
+        let ids = syncAllGoogleCalendars ? allGoogleCalendarIds : selectedGoogleCalendarIds
+        return ids.filter { $0 != googleSyncCalendarId }
     }
 
     func selectGoogleCalendars(_ ids: [String]) {
-        selectedGoogleCalendarIds = ids
+        selectedGoogleCalendarIds = ids.filter { $0 != googleSyncCalendarId }
         syncAllGoogleCalendars = false
         saveSettings()
     }
@@ -92,20 +132,14 @@ class SyncManager {
     }
 
     var icloudCalendarsConfigured: Bool {
-        return syncAllICloudCalendars || !selectedICloudCalendars.isEmpty
+        syncAllICloudCalendars || !selectedICloudCalendarIds.isEmpty
     }
 
     // MARK: - Calendar Access
 
     func requestCalendarAccess() async -> Bool {
         do {
-            let granted: Bool
-            if #available(macOS 14.0, *) {
-                granted = try await eventStore.requestFullAccessToEvents()
-            } else {
-                granted = try await eventStore.requestAccess(to: .event)
-            }
-            return granted
+            return try await calendarStore.requestCalendarAccess()
         } catch {
             logError("Calendar access error: \(error)")
             return false
@@ -113,39 +147,37 @@ class SyncManager {
     }
 
     func getICloudCalendars() -> [EKCalendar] {
-        return eventStore.calendars(for: .event).filter { calendar in
-            // Filter to iCloud/CalDAV calendars that are likely iCloud
-            guard let source = calendar.source else { return false }
-            return source.sourceType == .calDAV &&
-                   (source.title.lowercased().contains("icloud") ||
-                    calendar.source?.sourceIdentifier.contains("icloud") == true ||
-                    source.title == "iCloud")
-        }
+        calendarStore.calendars()
+            .filter(isSelectableICloudCalendar(_:))
+            .compactMap { ($0 as? EventKitCalendar)?.wrapped }
     }
 
     func selectICloudCalendar(_ calendar: EKCalendar) {
-        selectedICloudCalendars = [calendar]
+        selectedICloudCalendarIds = [calendar.calendarIdentifier]
         syncAllICloudCalendars = false
         saveSettings()
     }
 
     func selectICloudCalendars(_ calendars: [EKCalendar]) {
-        selectedICloudCalendars = calendars
+        selectedICloudCalendarIds = calendars.map(\.calendarIdentifier)
+        syncAllICloudCalendars = false
+        saveSettings()
+    }
+
+    func selectICloudCalendarsById(_ ids: [String]) {
+        selectedICloudCalendarIds = ids
         syncAllICloudCalendars = false
         saveSettings()
     }
 
     func selectAllICloudCalendars() {
         syncAllICloudCalendars = true
-        selectedICloudCalendars = []
+        selectedICloudCalendarIds = []
         saveSettings()
     }
 
     func getActiveICloudCalendars() -> [EKCalendar] {
-        if syncAllICloudCalendars {
-            return getICloudCalendars()
-        }
-        return selectedICloudCalendars
+        activeICloudCalendars().compactMap { ($0 as? EventKitCalendar)?.wrapped }
     }
 
     // MARK: - Google Authentication
@@ -154,16 +186,13 @@ class SyncManager {
         let success = await googleAuth.authenticate()
         if success {
             do {
-                // Get all Google calendars
                 googleCalendars = try await googleAPI.listCalendars()
-                allGoogleCalendarIds = googleCalendars.map { $0.id }
+                allGoogleCalendarIds = selectableGoogleCalendars.map(\.id)
 
-                // Default to syncing all calendars
                 if selectedGoogleCalendarIds.isEmpty {
                     syncAllGoogleCalendars = true
                 }
 
-                // Create or find the sync destination calendars
                 await MainActor.run {
                     icloudSyncCalendar = findOrCreateICloudSyncCalendar()
                 }
@@ -182,7 +211,7 @@ class SyncManager {
         guard googleAuth.isAuthenticated else { return false }
         do {
             googleCalendars = try await googleAPI.listCalendars()
-            allGoogleCalendarIds = googleCalendars.map { $0.id }
+            allGoogleCalendarIds = selectableGoogleCalendars.map(\.id)
             return true
         } catch {
             logError("Failed to refresh Google calendars: \(error)")
@@ -191,45 +220,26 @@ class SyncManager {
     }
 
     /// Find or create the "Google Sync" calendar in iCloud for receiving Google events
-    private func findOrCreateICloudSyncCalendar() -> EKCalendar? {
-        let allCalendars = eventStore.calendars(for: .event)
+    private func findOrCreateICloudSyncCalendar() -> (any CalendarProtocol)? {
+        let allCalendars = calendarStore.calendars()
 
-        // Look for existing calendar (check both old "Google" name and new "Google Sync" name)
         if let existing = allCalendars.first(where: { $0.title == icloudSyncCalendarName }) {
             return existing
         }
 
-        // Check for old "Google" calendar and rename it
-        if let oldCalendar = allCalendars.first(where: { $0.title == "Google" }) {
-            oldCalendar.title = icloudSyncCalendarName
-            do {
-                try eventStore.saveCalendar(oldCalendar, commit: true)
-                logInfo("Renamed 'Google' calendar to '\(icloudSyncCalendarName)'")
-                return oldCalendar
-            } catch {
-                logError("Failed to rename calendar: \(error)")
-                return oldCalendar  // Still usable with old name
-            }
-        }
-
-        // Create new calendar in iCloud source
-        guard let icloudSource = eventStore.sources.first(where: {
-            $0.sourceType == .calDAV &&
-            ($0.title.lowercased().contains("icloud") || $0.title == "iCloud")
-        }) ?? eventStore.sources.first(where: { $0.sourceType == .calDAV }) else {
+        guard let icloudSource = calendarStore.sources.first(where: isICloudSource(_:))
+            ?? calendarStore.sources.first(where: { $0.sourceType == .calDAV }) else {
             logError("No iCloud source found for creating sync calendar")
             return nil
         }
 
-        let newCalendar = EKCalendar(for: .event, eventStore: eventStore)
+        let newCalendar = calendarStore.makeCalendar()
         newCalendar.title = icloudSyncCalendarName
         newCalendar.source = icloudSource
-
-        // Set a distinctive color (Google blue)
         newCalendar.cgColor = CGColor(red: 0.26, green: 0.52, blue: 0.96, alpha: 1.0)
 
         do {
-            try eventStore.saveCalendar(newCalendar, commit: true)
+            try calendarStore.saveCalendar(newCalendar)
             logInfo("Created '\(icloudSyncCalendarName)' calendar in iCloud")
             return newCalendar
         } catch {
@@ -240,36 +250,30 @@ class SyncManager {
 
     /// Find or create the "iCloud Sync" calendar in Google for receiving iCloud events
     private func findOrCreateGoogleSyncCalendar() async throws -> String {
-        // Refresh calendar list
         googleCalendars = try await googleAPI.listCalendars()
 
-        // Look for existing calendar
         if let existing = googleCalendars.first(where: { $0.summary == googleSyncCalendarName }) {
             logDebug("Found existing '\(googleSyncCalendarName)' calendar in Google: \(existing.id)")
             return existing.id
         }
 
-        // Create new calendar
         let newCalendar = try await googleAPI.createCalendar(summary: googleSyncCalendarName)
         logInfo("Created '\(googleSyncCalendarName)' calendar in Google: \(newCalendar.id)")
 
-        // Refresh calendar list to include new calendar
         googleCalendars = try await googleAPI.listCalendars()
-        allGoogleCalendarIds = googleCalendars.map { $0.id }
-
+        allGoogleCalendarIds = selectableGoogleCalendars.map(\.id)
         return newCalendar.id
     }
 
     // MARK: - Sync
 
     func performSync() async -> Result<SyncResult, Error> {
-        let icloudCalendars = getActiveICloudCalendars()
+        let icloudCalendars = activeICloudCalendars()
         let activeGoogleCalendars = getActiveGoogleCalendarIds()
         guard !icloudCalendars.isEmpty, !activeGoogleCalendars.isEmpty else {
             return .failure(SyncError.notConfigured)
         }
 
-        // Ensure we have destination calendars for sync
         if icloudSyncCalendar == nil {
             await MainActor.run {
                 icloudSyncCalendar = findOrCreateICloudSyncCalendar()
@@ -279,7 +283,6 @@ class SyncManager {
             return .failure(SyncError.noDestinationCalendar)
         }
 
-        // Ensure we have the Google sync calendar
         if googleSyncCalendarId == nil {
             do {
                 googleSyncCalendarId = try await findOrCreateGoogleSyncCalendar()
@@ -304,16 +307,15 @@ class SyncManager {
         var result = SyncResult()
 
         do {
-            // Get events from selected Google calendars
-            var allGoogleEvents: [GoogleCalendarAPI.Event] = []
+            var allGoogleSourceEvents: [GoogleSourceEvent] = []
             for calendarId in activeGoogleCalendars {
                 let events = try await googleAPI.listEvents(calendarId: calendarId, from: startDate, to: endDate)
-                allGoogleEvents.append(contentsOf: events)
+                allGoogleSourceEvents.append(contentsOf: events.map { GoogleSourceEvent(sourceCalendarId: calendarId, event: $0) })
             }
+            let allGoogleEvents = allGoogleSourceEvents.map(\.event)
             logInfo("[Sync] Found \(allGoogleEvents.count) Google events")
 
-            // Collect all iCloud events across selected calendars (excluding the sync destination calendar)
-            var allICloudEvents: [EKEvent] = []
+            var allICloudEvents: [any CalendarEventProtocol] = []
             for calendar in icloudCalendars where calendar.calendarIdentifier != icloudDestination.calendarIdentifier {
                 let events = getICloudEvents(from: startDate, to: endDate, calendar: calendar)
                 logDebug("[Sync] Found \(events.count) events in iCloud calendar '\(calendar.title)'")
@@ -321,7 +323,6 @@ class SyncManager {
             }
             logInfo("[Sync] Total iCloud events to sync: \(allICloudEvents.count)")
 
-            // Log date distribution of iCloud events
             var eventsByMonth: [String: Int] = [:]
             let monthFormatter = DateFormatter()
             monthFormatter.dateFormat = "MMM yyyy"
@@ -334,32 +335,46 @@ class SyncManager {
             let sortedMonths = eventsByMonth.sorted { $0.key < $1.key }
             logDebug("[Sync] iCloud events by month: \(sortedMonths.map { "\($0.key): \($0.value)" }.joined(separator: ", "))")
 
-            // Also get events from iCloud sync calendar for duplicate checking
-            let icloudSyncEvents = getICloudEvents(from: startDate, to: endDate, calendar: icloudDestination)
+            var icloudSyncEvents = getICloudEvents(from: startDate, to: endDate, calendar: icloudDestination)
+            var googleSyncEvents = try await googleAPI.listEvents(calendarId: googleDestination, from: startDate, to: endDate)
 
-            // Sync iCloud -> Google (to dedicated "iCloud Sync" calendar ONLY)
+            try await reconcileDeselectedManagedOutputs(
+                activeICloudCalendarIds: Set(icloudCalendars.map(\.calendarIdentifier)),
+                activeGoogleCalendarIds: Set(activeGoogleCalendars),
+                icloudDestination: icloudDestination,
+                googleDestination: googleDestination,
+                icloudSyncEvents: &icloudSyncEvents,
+                googleSyncEvents: &googleSyncEvents,
+                result: &result
+            )
+
             logDebug("[Sync] Using Google destination calendar: \(googleSyncCalendarName) (\(googleDestination))")
-            let currentICloudSyncKeys = Set(allICloudEvents.compactMap { SyncKeyUtility.syncKey(for: $0) })
+            let currentICloudSyncKeys = Set(allICloudEvents.compactMap { SyncKeyUtility.syncKey(eventId: $0.eventIdentifier, startDate: $0.startDate) })
 
             for event in allICloudEvents {
-                guard let eventSyncKey = SyncKeyUtility.syncKey(for: event) else {
+                guard let eventSyncKey = SyncKeyUtility.syncKey(eventId: event.eventIdentifier, startDate: event.startDate) else {
                     logDebug("[Sync] Skipping iCloud event '\(event.title ?? "untitled")' - no eventIdentifier or startDate")
                     continue
                 }
 
-                // Skip if already synced
-                if syncedEvents.icloudToGoogle[eventSyncKey] != nil {
+                if let googleMirrorId = syncedEvents.icloudToGoogle[eventSyncKey] {
+                    if let sourceCalendarId = event.calendar?.calendarIdentifier {
+                        upsertManagedSyncRecord(
+                            direction: .icloudToGoogle,
+                            sourceCalendarId: sourceCalendarId,
+                            sourceEventId: eventSyncKey,
+                            mirrorEventId: googleMirrorId
+                        )
+                    }
                     logDebug("[Sync] Skipping '\(event.title ?? "untitled")' - already in sync state")
                     continue
                 }
 
-                // Check if similar event exists in Google
                 if eventExistsInGoogle(event, googleEvents: allGoogleEvents) {
                     logDebug("[Sync] Skipping '\(event.title ?? "untitled")' - similar event exists in Google")
                     continue
                 }
 
-                // Create in Google (dedicated sync calendar ONLY)
                 logDebug("[Sync] Creating '\(event.title ?? "untitled")' in Google (calendar: \(googleSyncCalendarName))...")
                 do {
                     let googleEvent = try await createGoogleEventInSyncCalendar(from: event, calendarId: googleDestination)
@@ -367,6 +382,14 @@ class SyncManager {
                         syncedEvents.icloudToGoogle[eventSyncKey] = gid
                         syncedEvents.icloudOriginated.insert(eventSyncKey)
                         syncedEvents.googleToICloud[gid] = eventSyncKey
+                        if let sourceCalendarId = event.calendar?.calendarIdentifier {
+                            upsertManagedSyncRecord(
+                                direction: .icloudToGoogle,
+                                sourceCalendarId: sourceCalendarId,
+                                sourceEventId: eventSyncKey,
+                                mirrorEventId: gid
+                            )
+                        }
                         result.icloudToGoogle += 1
                         logDebug("[Sync] Created '\(event.title ?? "untitled")' -> Google ID: \(gid)")
                     } else {
@@ -377,39 +400,105 @@ class SyncManager {
                 }
             }
 
-            // Delete from Google: ONLY events in the dedicated sync calendar
-            // SAFETY: We only delete from "iCloud Sync" calendar, never user's calendars
-            for icloudSyncKey in syncedEvents.icloudOriginated {
-                // If this iCloud event no longer exists
-                if !currentICloudSyncKeys.contains(icloudSyncKey) {
-                    // Get the corresponding Google event ID
-                    if let googleEventId = syncedEvents.icloudToGoogle[icloudSyncKey] {
-                        // Delete from Google sync calendar ONLY
-                        do {
-                            try await deleteFromGoogleSyncCalendarOnly(eventId: googleEventId, calendarId: googleDestination)
-                            syncedEvents.icloudToGoogle.removeValue(forKey: icloudSyncKey)
-                            syncedEvents.googleToICloud.removeValue(forKey: googleEventId)
-                            syncedEvents.icloudOriginated.remove(icloudSyncKey)
-                            result.deletedFromGoogle += 1
-                        } catch {
-                            logError("Failed to delete Google event: \(error)")
+            for icloudSyncKey in Array(syncedEvents.icloudOriginated) {
+                if !currentICloudSyncKeys.contains(icloudSyncKey),
+                   let googleEventId = syncedEvents.icloudToGoogle[icloudSyncKey] {
+                    do {
+                        try await deleteFromGoogleSyncCalendarOnly(eventId: googleEventId, calendarId: googleDestination)
+                        syncedEvents.icloudToGoogle.removeValue(forKey: icloudSyncKey)
+                        syncedEvents.googleToICloud.removeValue(forKey: googleEventId)
+                        syncedEvents.icloudOriginated.remove(icloudSyncKey)
+                        syncedEvents.managedSyncRecords.removeAll {
+                            $0.direction == .icloudToGoogle && ($0.sourceEventId == icloudSyncKey || $0.mirrorEventId == googleEventId)
                         }
+                        googleSyncEvents.removeAll { $0.id == googleEventId }
+                        result.deletedFromGoogle += 1
+                    } catch {
+                        logError("Failed to delete Google event: \(error)")
                     }
                 }
             }
 
-            // Detect orphaned events in "iCloud Sync" Google calendar (don't auto-delete)
-            // These are events not in sync state that don't have a matching iCloud event
+            let allICloudEventsForCheck = allICloudEvents + icloudSyncEvents
+            let currentSyncEventIds = Set(icloudSyncEvents.compactMap(\.eventIdentifier))
+
+            for sourceEvent in allGoogleSourceEvents {
+                let event = sourceEvent.event
+                guard let eventId = event.id, event.status != "cancelled" else { continue }
+
+                if syncedEvents.suppressedGoogleEvents.contains(eventId) { continue }
+
+                if let previousICloudId = syncedEvents.googleToICloud[eventId],
+                   !currentSyncEventIds.contains(previousICloudId) {
+                    syncedEvents.suppressedGoogleEvents.insert(eventId)
+                    syncedEvents.googleToICloud.removeValue(forKey: eventId)
+                    syncedEvents.icloudToGoogle.removeValue(forKey: previousICloudId)
+                    syncedEvents.managedSyncRecords.removeAll {
+                        $0.direction == .googleToICloud && ($0.sourceEventId == eventId || $0.mirrorEventId == previousICloudId)
+                    }
+                    continue
+                }
+
+                if let mirrorEventId = syncedEvents.googleToICloud[eventId] {
+                    upsertManagedSyncRecord(
+                        direction: .googleToICloud,
+                        sourceCalendarId: sourceEvent.sourceCalendarId,
+                        sourceEventId: eventId,
+                        mirrorEventId: mirrorEventId
+                    )
+                    continue
+                }
+
+                if eventExistsInICloud(event, icloudEvents: allICloudEventsForCheck) { continue }
+
+                if let icloudEvent = createICloudEventInSyncCalendar(from: event, calendar: icloudDestination),
+                   let icloudEventId = icloudEvent.eventIdentifier {
+                    syncedEvents.googleToICloud[eventId] = icloudEventId
+                    syncedEvents.icloudToGoogle[icloudEventId] = eventId
+                    upsertManagedSyncRecord(
+                        direction: .googleToICloud,
+                        sourceCalendarId: sourceEvent.sourceCalendarId,
+                        sourceEventId: eventId,
+                        mirrorEventId: icloudEventId
+                    )
+                    icloudSyncEvents.append(icloudEvent)
+                    result.googleToICloud += 1
+                }
+            }
+
+            let activeGoogleEventIds: Set<String> = Set(allGoogleEvents.compactMap { googleEvent in
+                guard googleEvent.status != "cancelled" else { return nil }
+                return googleEvent.id
+            })
+
+            for event in icloudSyncEvents {
+                guard let icloudEventId = event.eventIdentifier,
+                      let googleEventId = syncedEvents.icloudToGoogle[icloudEventId] else {
+                    continue
+                }
+
+                if !activeGoogleEventIds.contains(googleEventId) {
+                    if deleteFromICloudSyncCalendarOnly(event, calendar: icloudDestination) {
+                        syncedEvents.googleToICloud.removeValue(forKey: googleEventId)
+                        syncedEvents.icloudToGoogle.removeValue(forKey: icloudEventId)
+                        syncedEvents.managedSyncRecords.removeAll {
+                            $0.direction == .googleToICloud && ($0.sourceEventId == googleEventId || $0.mirrorEventId == icloudEventId)
+                        }
+                        result.deletedFromICloud += 1
+                    }
+                }
+            }
+
+            let managedGoogleMirrorIds = Set(syncedEvents.managedSyncRecords.filter { $0.direction == .icloudToGoogle }.map(\.mirrorEventId))
             var detectedGoogleOrphans: [(id: String, title: String)] = []
-            let googleSyncEvents = try await googleAPI.listEvents(calendarId: googleDestination, from: startDate, to: endDate)
+            googleSyncEvents = try await googleAPI.listEvents(calendarId: googleDestination, from: startDate, to: endDate)
             for googleEvent in googleSyncEvents {
                 guard let googleId = googleEvent.id,
                       googleEvent.status != "cancelled" else { continue }
 
-                // Skip if this event IS in the sync state
                 if syncedEvents.googleToICloud[googleId] != nil { continue }
+                if managedGoogleMirrorIds.contains(googleId) { continue }
 
-                // Check if there's a matching event in iCloud
                 let hasMatchInICloud = allICloudEvents.contains { icloudEvent in
                     guard let summary = googleEvent.summary,
                           let startStr = googleEvent.start?.dateTime ?? googleEvent.start?.date,
@@ -422,10 +511,9 @@ class SyncManager {
                     guard let gStart = googleStart else { return false }
 
                     return icloudEvent.title == summary &&
-                           abs(icloudStart.timeIntervalSince(gStart)) < EventMatchingUtility.timeTolerance
+                        abs(icloudStart.timeIntervalSince(gStart)) < EventMatchingUtility.timeTolerance
                 }
 
-                // If no match in iCloud, this is an orphan
                 if !hasMatchInICloud {
                     logDebug("[Sync] Found orphaned event '\(googleEvent.summary ?? "untitled")' in iCloud Sync calendar")
                     detectedGoogleOrphans.append((id: googleId, title: googleEvent.summary ?? "untitled"))
@@ -433,76 +521,15 @@ class SyncManager {
             }
             orphanedGoogleEvents = detectedGoogleOrphans
 
-            // Sync Google -> iCloud (to dedicated "Google Sync" calendar ONLY)
-            let allICloudEventsForCheck = allICloudEvents + icloudSyncEvents
-
-            // Build set of current sync calendar event IDs for suppression detection
-            let currentSyncEventIds = Set(icloudSyncEvents.compactMap { $0.eventIdentifier })
-
-            for event in allGoogleEvents {
-                guard let eventId = event.id, event.status != "cancelled" else { continue }
-
-                // Skip if user manually deleted this event from "Google" calendar
-                if syncedEvents.suppressedGoogleEvents.contains(eventId) { continue }
-
-                // Check if this was previously synced but now missing from sync calendar
-                // This means the user manually deleted it - add to suppressed set
-                if let previousICloudId = syncedEvents.googleToICloud[eventId],
-                   !currentSyncEventIds.contains(previousICloudId) {
-                    syncedEvents.suppressedGoogleEvents.insert(eventId)
-                    syncedEvents.googleToICloud.removeValue(forKey: eventId)
-                    syncedEvents.icloudToGoogle.removeValue(forKey: previousICloudId)
-                    continue
-                }
-
-                // Skip if already synced
-                if syncedEvents.googleToICloud[eventId] != nil { continue }
-
-                // Check if similar event exists in any iCloud calendar
-                if eventExistsInICloud(event, icloudEvents: allICloudEventsForCheck) { continue }
-
-                // Create in iCloud (dedicated sync calendar ONLY)
-                if let icloudEvent = createICloudEventInSyncCalendar(from: event, calendar: icloudDestination) {
-                    syncedEvents.googleToICloud[eventId] = icloudEvent.eventIdentifier
-                    if let iid = icloudEvent.eventIdentifier {
-                        syncedEvents.icloudToGoogle[iid] = eventId
-                    }
-                    result.googleToICloud += 1
-                }
-            }
-
-            // Delete events from "Google Sync" calendar that no longer exist in Google
-            // SAFETY: This ONLY deletes from the dedicated sync calendar, never user's calendars
-            let activeGoogleEventIds = Set(allGoogleEvents.compactMap { $0.id }.filter { id in
-                allGoogleEvents.first { $0.id == id }?.status != "cancelled"
-            })
-
-            for event in icloudSyncEvents {
-                guard let icloudEventId = event.eventIdentifier,
-                      let googleEventId = syncedEvents.icloudToGoogle[icloudEventId] else {
-                    continue
-                }
-
-                // If the Google event no longer exists or is cancelled, delete from sync calendar
-                if !activeGoogleEventIds.contains(googleEventId) {
-                    if deleteFromICloudSyncCalendarOnly(event, calendar: icloudDestination) {
-                        syncedEvents.googleToICloud.removeValue(forKey: googleEventId)
-                        syncedEvents.icloudToGoogle.removeValue(forKey: icloudEventId)
-                        result.deletedFromICloud += 1
-                    }
-                }
-            }
-
-            // Detect orphaned events in "Google Sync" calendar (don't auto-delete)
-            // These are events not in sync state that don't have a matching Google event
-            var detectedICloudOrphans: [EKEvent] = []
+            let managedICloudMirrorIds = Set(syncedEvents.managedSyncRecords.filter { $0.direction == .googleToICloud }.map(\.mirrorEventId))
+            var detectedICloudOrphans: [any CalendarEventProtocol] = []
+            icloudSyncEvents = getICloudEvents(from: startDate, to: endDate, calendar: icloudDestination)
             for event in icloudSyncEvents {
                 guard let icloudEventId = event.eventIdentifier else { continue }
 
-                // Skip if this event IS in the sync state (already handled above)
                 if syncedEvents.icloudToGoogle[icloudEventId] != nil { continue }
+                if managedICloudMirrorIds.contains(icloudEventId) { continue }
 
-                // Check if there's a matching event in Google
                 let hasMatchInGoogle = allGoogleEvents.contains { googleEvent in
                     guard let summary = googleEvent.summary,
                           googleEvent.status != "cancelled",
@@ -516,53 +543,102 @@ class SyncManager {
                     guard let gStart = googleStart else { return false }
 
                     return event.title == summary &&
-                           abs(icloudStart.timeIntervalSince(gStart)) < EventMatchingUtility.timeTolerance
+                        abs(icloudStart.timeIntervalSince(gStart)) < EventMatchingUtility.timeTolerance
                 }
 
-                // If no match in Google, this is an orphan
                 if !hasMatchInGoogle {
                     logDebug("[Sync] Found orphaned event '\(event.title ?? "untitled")' in Google Sync calendar")
                     detectedICloudOrphans.append(event)
                 }
             }
-            orphanedICloudEvents = detectedICloudOrphans
+            orphanedICloudMirrorEvents = detectedICloudOrphans
 
             saveSyncState()
             logDebug("[Sync] Saved sync state (\(syncedEvents.icloudToGoogle.count) iCloud->Google mappings)")
             logInfo("[Sync] Complete: \(result.icloudToGoogle) to Google, \(result.googleToICloud) to iCloud, \(result.deletedFromGoogle) deleted from Google, \(result.deletedFromICloud) deleted from iCloud")
             return .success(result)
-
         } catch {
             logError("[Sync] Error: \(error)")
             return .failure(error)
         }
     }
 
+    private func reconcileDeselectedManagedOutputs(
+        activeICloudCalendarIds: Set<String>,
+        activeGoogleCalendarIds: Set<String>,
+        icloudDestination: any CalendarProtocol,
+        googleDestination: String,
+        icloudSyncEvents: inout [any CalendarEventProtocol],
+        googleSyncEvents: inout [GoogleCalendarAPI.Event],
+        result: inout SyncResult
+    ) async throws {
+        let googleDeselections = ManagedSyncReconciler.reconcile(
+            records: syncedEvents.managedSyncRecords,
+            direction: .googleToICloud,
+            activeSourceCalendarIds: activeGoogleCalendarIds
+        )
+
+        for mirrorEventId in googleDeselections.mirrorEventIdsToDelete {
+            guard let event = icloudSyncEvents.first(where: { $0.eventIdentifier == mirrorEventId }) else {
+                syncedEvents.managedSyncRecords.removeAll { $0.direction == .googleToICloud && $0.mirrorEventId == mirrorEventId }
+                continue
+            }
+
+            if deleteFromICloudSyncCalendarOnly(event, calendar: icloudDestination) {
+                if let record = syncedEvents.managedSyncRecords.first(where: { $0.direction == .googleToICloud && $0.mirrorEventId == mirrorEventId }) {
+                    syncedEvents.googleToICloud.removeValue(forKey: record.sourceEventId)
+                    syncedEvents.icloudToGoogle.removeValue(forKey: record.mirrorEventId)
+                }
+                syncedEvents.managedSyncRecords.removeAll { $0.direction == .googleToICloud && $0.mirrorEventId == mirrorEventId }
+                icloudSyncEvents.removeAll { $0.eventIdentifier == mirrorEventId }
+                result.deletedFromICloud += 1
+            }
+        }
+
+        let icloudDeselections = ManagedSyncReconciler.reconcile(
+            records: syncedEvents.managedSyncRecords,
+            direction: .icloudToGoogle,
+            activeSourceCalendarIds: activeICloudCalendarIds
+        )
+
+        for mirrorEventId in icloudDeselections.mirrorEventIdsToDelete {
+            do {
+                try await deleteFromGoogleSyncCalendarOnly(eventId: mirrorEventId, calendarId: googleDestination)
+                if let record = syncedEvents.managedSyncRecords.first(where: { $0.direction == .icloudToGoogle && $0.mirrorEventId == mirrorEventId }) {
+                    syncedEvents.icloudToGoogle.removeValue(forKey: record.sourceEventId)
+                    syncedEvents.googleToICloud.removeValue(forKey: record.mirrorEventId)
+                    syncedEvents.icloudOriginated.remove(record.sourceEventId)
+                }
+                syncedEvents.managedSyncRecords.removeAll { $0.direction == .icloudToGoogle && $0.mirrorEventId == mirrorEventId }
+                googleSyncEvents.removeAll { $0.id == mirrorEventId }
+                result.deletedFromGoogle += 1
+            } catch {
+                logError("Failed to delete deselected Google sync event: \(error)")
+            }
+        }
+    }
+
     // MARK: - iCloud Event Operations
 
-    private func getICloudEvents(from startDate: Date, to endDate: Date, calendar: EKCalendar) -> [EKEvent] {
-        let predicate = eventStore.predicateForEvents(withStart: startDate, end: endDate, calendars: [calendar])
-        return eventStore.events(matching: predicate)
+    private func getICloudEvents(from startDate: Date, to endDate: Date, calendar: any CalendarProtocol) -> [any CalendarEventProtocol] {
+        calendarStore.events(from: startDate, to: endDate, calendar: calendar)
     }
 
     /// SAFETY: Deletes an event ONLY if it belongs to the dedicated iCloud sync calendar.
-    /// Will refuse to delete events from any other calendar.
-    private func deleteFromICloudSyncCalendarOnly(_ event: EKEvent, calendar: EKCalendar) -> Bool {
-        // SAFETY: Verify this event belongs to the sync calendar
+    private func deleteFromICloudSyncCalendarOnly(_ event: any CalendarEventProtocol, calendar: any CalendarProtocol) -> Bool {
         guard let eventCal = event.calendar,
               eventCal.calendarIdentifier == calendar.calendarIdentifier else {
             logWarning("SAFETY: Refused to delete iCloud event '\(event.title ?? "")' - not in sync calendar")
             return false
         }
 
-        // SAFETY: Double-check the calendar title matches our sync calendar
-        guard eventCal.title == icloudSyncCalendarName || eventCal.title == "Google" else {
+        guard eventCal.title == icloudSyncCalendarName else {
             logWarning("SAFETY: Refused to delete iCloud event '\(event.title ?? "")' - calendar is '\(eventCal.title)', not '\(icloudSyncCalendarName)'")
             return false
         }
 
         do {
-            try eventStore.remove(event, span: .thisEvent)
+            try calendarStore.remove(event)
             return true
         } catch {
             logError("Failed to delete iCloud event: \(error)")
@@ -571,9 +647,7 @@ class SyncManager {
     }
 
     /// SAFETY: Deletes an event ONLY from the dedicated Google sync calendar.
-    /// Will refuse to delete from any other calendar.
     private func deleteFromGoogleSyncCalendarOnly(eventId: String, calendarId: String) async throws {
-        // SAFETY: Verify we're deleting from the sync calendar
         guard calendarId == googleSyncCalendarId else {
             logWarning("SAFETY: Refused to delete Google event '\(eventId)' - calendar '\(calendarId)' is not the sync calendar")
             return
@@ -583,20 +657,18 @@ class SyncManager {
     }
 
     /// SAFETY: Creates an event ONLY in the dedicated iCloud sync calendar.
-    private func createICloudEventInSyncCalendar(from googleEvent: GoogleCalendarAPI.Event, calendar: EKCalendar) -> EKEvent? {
-        // SAFETY: Verify we're creating in the sync calendar
-        guard calendar.title == icloudSyncCalendarName || calendar.title == "Google" else {
+    private func createICloudEventInSyncCalendar(from googleEvent: GoogleCalendarAPI.Event, calendar: any CalendarProtocol) -> (any CalendarEventProtocol)? {
+        guard calendar.title == icloudSyncCalendarName else {
             logWarning("SAFETY: Refused to create iCloud event - calendar '\(calendar.title)' is not the sync calendar")
             return nil
         }
 
-        let event = EKEvent(eventStore: eventStore)
+        let event = calendarStore.makeEvent()
         event.calendar = calendar
         event.title = googleEvent.summary ?? "Untitled"
         event.notes = googleEvent.description
         event.location = googleEvent.location
 
-        // Parse dates
         if let start = googleEvent.start {
             if let dateTime = start.dateTime {
                 event.startDate = DateUtilities.parseISO8601(dateTime)
@@ -610,18 +682,15 @@ class SyncManager {
         if let end = googleEvent.end {
             if let dateTime = end.dateTime {
                 event.endDate = DateUtilities.parseISO8601(dateTime)
-            } else if let date = end.date {
-                // All-day events: end date is exclusive in Google, inclusive in EventKit
-                if let d = DateUtilities.parseDate(date) {
-                    event.endDate = Calendar.current.date(byAdding: .day, value: -1, to: d) ?? d
-                }
+            } else if let date = end.date, let parsed = DateUtilities.parseDate(date) {
+                event.endDate = Calendar.current.date(byAdding: .day, value: -1, to: parsed) ?? parsed
             }
         }
 
         guard event.startDate != nil, event.endDate != nil else { return nil }
 
         do {
-            try eventStore.save(event, span: .thisEvent)
+            try calendarStore.save(event)
             return event
         } catch {
             logError("Failed to create iCloud event: \(error)")
@@ -629,32 +698,29 @@ class SyncManager {
         }
     }
 
-    private func eventExistsInICloud(_ googleEvent: GoogleCalendarAPI.Event, icloudEvents: [EKEvent]) -> Bool {
+    private func eventExistsInICloud(_ googleEvent: GoogleCalendarAPI.Event, icloudEvents: [any CalendarEventProtocol]) -> Bool {
         guard let summary = googleEvent.summary,
               let startDateTime = googleEvent.start?.dateTime ?? googleEvent.start?.date else {
             return false
         }
 
-        let googleStart: Date?
-        if googleEvent.start?.dateTime != nil {
-            googleStart = DateUtilities.parseISO8601(startDateTime)
-        } else {
-            googleStart = DateUtilities.parseDate(startDateTime)
-        }
+        let googleStart = googleEvent.start?.dateTime != nil
+            ? DateUtilities.parseISO8601(startDateTime)
+            : DateUtilities.parseDate(startDateTime)
 
         guard let start = googleStart else { return false }
 
         return icloudEvents.contains { event in
-            event.title == summary &&
-            abs(event.startDate.timeIntervalSince(start)) < EventMatchingUtility.timeTolerance
+            guard let eventStart = event.startDate else { return false }
+            return event.title == summary &&
+                abs(eventStart.timeIntervalSince(start)) < EventMatchingUtility.timeTolerance
         }
     }
 
     // MARK: - Google Event Operations
 
     /// SAFETY: Creates an event ONLY in the dedicated Google sync calendar.
-    private func createGoogleEventInSyncCalendar(from icloudEvent: EKEvent, calendarId: String) async throws -> GoogleCalendarAPI.Event {
-        // SAFETY: Verify we're creating in the sync calendar
+    private func createGoogleEventInSyncCalendar(from icloudEvent: any CalendarEventProtocol, calendarId: String) async throws -> GoogleCalendarAPI.Event {
         guard calendarId == googleSyncCalendarId else {
             logWarning("SAFETY: Refused to create Google event - calendar '\(calendarId)' is not the sync calendar '\(googleSyncCalendarId ?? "nil")'")
             throw SyncError.invalidEvent
@@ -676,7 +742,6 @@ class SyncManager {
 
         if icloudEvent.isAllDay {
             start = GoogleCalendarAPI.EventDateTime(date: dateFormatter.string(from: startDate))
-            // Google uses exclusive end date for all-day events
             let adjustedEndDate = Calendar.current.date(byAdding: .day, value: 1, to: endDate) ?? endDate
             end = GoogleCalendarAPI.EventDateTime(date: dateFormatter.string(from: adjustedEndDate))
         } else {
@@ -695,7 +760,7 @@ class SyncManager {
         return try await googleAPI.createEvent(calendarId: calendarId, event: event)
     }
 
-    private func eventExistsInGoogle(_ icloudEvent: EKEvent, googleEvents: [GoogleCalendarAPI.Event]) -> Bool {
+    private func eventExistsInGoogle(_ icloudEvent: any CalendarEventProtocol, googleEvents: [GoogleCalendarAPI.Event]) -> Bool {
         guard let icloudStart = icloudEvent.startDate else { return false }
 
         return googleEvents.contains { googleEvent in
@@ -704,38 +769,29 @@ class SyncManager {
                 return false
             }
 
-            let googleStart: Date?
-            if googleEvent.start?.dateTime != nil {
-                googleStart = DateUtilities.parseISO8601(startStr)
-            } else {
-                googleStart = DateUtilities.parseDate(startStr)
-            }
+            let googleStart = googleEvent.start?.dateTime != nil
+                ? DateUtilities.parseISO8601(startStr)
+                : DateUtilities.parseDate(startStr)
 
             guard let start = googleStart else { return false }
 
             return summary == icloudEvent.title &&
-                   abs(start.timeIntervalSince(icloudStart)) < EventMatchingUtility.timeTolerance
+                abs(start.timeIntervalSince(icloudStart)) < EventMatchingUtility.timeTolerance
         }
     }
 
     // MARK: - Persistence
 
     private func loadSyncState() {
-        guard let data = try? Data(contentsOf: syncStateFile),
-              let state = try? JSONDecoder().decode(SyncState.self, from: data) else {
-            return
-        }
-        syncedEvents = state
+        syncedEvents = SyncStatePersistence.load(from: syncStateFile)
     }
 
     private func saveSyncState() {
-        if let data = try? JSONEncoder().encode(syncedEvents) {
-            try? data.write(to: syncStateFile)
-        }
+        _ = SyncStatePersistence.save(syncedEvents, to: syncStateFile)
     }
 
     private func loadSettings() {
-        let settings = SettingsPersistence.load()
+        let settings = SettingsPersistence.load(from: settingsFile)
 
         syncInterval = settings.syncInterval
         autoSyncEnabled = settings.autoSyncEnabled
@@ -743,25 +799,19 @@ class SyncManager {
         selectedGoogleCalendarIds = settings.selectedGoogleCalendarIds
         syncAllGoogleCalendars = settings.syncAllGoogleCalendars
         syncAllICloudCalendars = settings.syncAllICloudCalendars
+        selectedICloudCalendarIds = settings.selectedICloudCalendarIds
 
-        let allCalendars = eventStore.calendars(for: .event)
-
-        selectedICloudCalendars = settings.selectedICloudCalendarIds.compactMap { id in
-            allCalendars.first { $0.calendarIdentifier == id }
-        }
-
-        // Load iCloud sync calendar (with migration from old name)
+        let allCalendars = calendarStore.calendars()
         if let destId = settings.icloudSyncCalendarId ?? settings.googleDestinationCalendarId {
             icloudSyncCalendar = allCalendars.first { $0.calendarIdentifier == destId }
         }
 
-        // Load Google sync calendar ID
         googleSyncCalendarId = settings.googleSyncCalendarId
     }
 
     private func saveSettings() {
         var settings = AppSettings()
-        settings.selectedICloudCalendarIds = selectedICloudCalendars.map { $0.calendarIdentifier }
+        settings.selectedICloudCalendarIds = selectedICloudCalendarIds
         settings.syncAllICloudCalendars = syncAllICloudCalendars
         settings.allGoogleCalendarIds = allGoogleCalendarIds
         settings.selectedGoogleCalendarIds = selectedGoogleCalendarIds
@@ -770,12 +820,12 @@ class SyncManager {
         settings.googleSyncCalendarId = googleSyncCalendarId
         settings.syncInterval = syncInterval
         settings.autoSyncEnabled = autoSyncEnabled
-        SettingsPersistence.save(settings)
+        SettingsPersistence.save(settings, to: settingsFile)
     }
 
     func resetSyncState() {
         syncedEvents = SyncState()
-        try? FileManager.default.removeItem(at: syncStateFile)
+        SyncStatePersistence.delete(at: syncStateFile)
     }
 
     func setAutoSyncEnabled(_ enabled: Bool) {
@@ -787,17 +837,15 @@ class SyncManager {
     func deleteOrphanedEvents() async -> Int {
         var deleted = 0
 
-        // Delete orphaned iCloud events
         if let calendar = icloudSyncCalendar {
-            for event in orphanedICloudEvents {
+            for event in orphanedICloudMirrorEvents {
                 if deleteFromICloudSyncCalendarOnly(event, calendar: calendar) {
                     deleted += 1
                 }
             }
         }
-        orphanedICloudEvents = []
+        orphanedICloudMirrorEvents = []
 
-        // Delete orphaned Google events
         if let calendarId = googleSyncCalendarId {
             for orphan in orphanedGoogleEvents {
                 do {
@@ -817,31 +865,26 @@ class SyncManager {
     func moveOrphanedEventsToCalendar() async -> Int {
         var moved = 0
 
-        // Move iCloud orphans to first selected iCloud calendar
-        let activeCalendars = getActiveICloudCalendars()
+        let activeCalendars = activeICloudCalendars()
         if let targetCalendar = activeCalendars.first {
-            logInfo("[Move] Moving \(orphanedICloudEvents.count) iCloud orphans to '\(targetCalendar.title)'")
+            logInfo("[Move] Moving \(orphanedICloudMirrorEvents.count) iCloud orphans to '\(targetCalendar.title)'")
 
-            for event in orphanedICloudEvents {
+            for event in orphanedICloudMirrorEvents {
                 logDebug("[Move] Moving '\(event.title ?? "untitled")'...")
                 event.calendar = targetCalendar
                 do {
-                    try eventStore.save(event, span: .thisEvent, commit: true)
+                    try calendarStore.save(event, commit: true)
                     moved += 1
                     logDebug("[Move] Successfully moved '\(event.title ?? "untitled")' to '\(targetCalendar.title)'")
                 } catch {
                     logError("[Move] Failed to move event '\(event.title ?? "untitled")': \(error)")
                 }
             }
-            orphanedICloudEvents = []
+            orphanedICloudMirrorEvents = []
         }
 
-        // Move Google orphans to primary Google calendar
-        // SAFETY: Only move from the dedicated sync calendar, never from user's calendars
         if let sourceCalendarId = googleSyncCalendarId,
            let primaryCalendar = googleCalendars.first(where: { $0.primary == true }) {
-
-            // SAFETY: Verify source is the sync calendar
             guard sourceCalendarId == googleSyncCalendarId else {
                 logWarning("[Move] SAFETY: Refusing to move from non-sync calendar")
                 return moved
@@ -867,6 +910,50 @@ class SyncManager {
         }
 
         return moved
+    }
+
+    // MARK: - Helpers
+
+    private func activeICloudCalendars() -> [any CalendarProtocol] {
+        if syncAllICloudCalendars {
+            return calendarStore.calendars().filter(isSelectableICloudCalendar(_:))
+        }
+
+        let selectedIds = Set(selectedICloudCalendarIds)
+        return calendarStore.calendars().filter { selectedIds.contains($0.calendarIdentifier) }
+    }
+
+    private func isSelectableICloudCalendar(_ calendar: any CalendarProtocol) -> Bool {
+        guard isICloudSource(calendar.source) else { return false }
+        return calendar.title != icloudSyncCalendarName
+    }
+
+    private func isICloudSource(_ source: (any CalendarSourceProtocol)?) -> Bool {
+        guard let source else { return false }
+        return source.sourceType == .calDAV &&
+            (source.title.lowercased().contains("icloud") ||
+             source.sourceIdentifier.lowercased().contains("icloud") ||
+             source.title == "iCloud")
+    }
+
+    private func upsertManagedSyncRecord(
+        direction: ManagedSyncDirection,
+        sourceCalendarId: String,
+        sourceEventId: String,
+        mirrorEventId: String
+    ) {
+        syncedEvents.managedSyncRecords.removeAll {
+            $0.direction == direction &&
+                ($0.sourceEventId == sourceEventId || $0.mirrorEventId == mirrorEventId)
+        }
+        syncedEvents.managedSyncRecords.append(
+            ManagedSyncRecord(
+                direction: direction,
+                sourceCalendarId: sourceCalendarId,
+                sourceEventId: sourceEventId,
+                mirrorEventId: mirrorEventId
+            )
+        )
     }
 }
 

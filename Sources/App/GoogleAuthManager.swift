@@ -3,7 +3,7 @@ import AppKit
 import CalendarSyncCore
 
 /// Handles Google OAuth2 authentication for Calendar API
-class GoogleAuthManager {
+class GoogleAuthManager: GoogleAuthManagerProtocol {
     /// Port for OAuth callback server
     static let oauthCallbackPort: UInt16 = 8085
 
@@ -150,7 +150,9 @@ class GoogleAuthManager {
         request.httpBody = body.data(using: .utf8)
 
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, _) = try await RetryUtility.withRetryHTTP {
+                try await URLSession.shared.data(for: request)
+            }
             let response = try JSONDecoder().decode(TokenResponse.self, from: data)
 
             accessToken = response.access_token
@@ -183,7 +185,9 @@ class GoogleAuthManager {
         request.httpBody = body.data(using: .utf8)
 
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, _) = try await RetryUtility.withRetryHTTP {
+                try await URLSession.shared.data(for: request)
+            }
             let response = try JSONDecoder().decode(TokenResponse.self, from: data)
 
             accessToken = response.access_token

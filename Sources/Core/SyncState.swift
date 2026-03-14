@@ -14,6 +14,9 @@ public struct SyncState: Codable, Equatable {
     /// Google events user deleted from "Google" calendar - don't re-sync
     public var suppressedGoogleEvents: Set<String> = []
 
+    /// Provenance for managed sync-calendar outputs so deselection can reconcile, not orphan.
+    public var managedSyncRecords: [ManagedSyncRecord] = []
+
     public init() {}
 
     // Custom decoding to handle missing fields with defaults
@@ -23,10 +26,11 @@ public struct SyncState: Codable, Equatable {
         googleToICloud = try container.decodeIfPresent([String: String].self, forKey: .googleToICloud) ?? [:]
         icloudOriginated = try container.decodeIfPresent(Set<String>.self, forKey: .icloudOriginated) ?? []
         suppressedGoogleEvents = try container.decodeIfPresent(Set<String>.self, forKey: .suppressedGoogleEvents) ?? []
+        managedSyncRecords = try container.decodeIfPresent([ManagedSyncRecord].self, forKey: .managedSyncRecords) ?? []
     }
 
     private enum CodingKeys: String, CodingKey {
-        case icloudToGoogle, googleToICloud, icloudOriginated, suppressedGoogleEvents
+        case icloudToGoogle, googleToICloud, icloudOriginated, suppressedGoogleEvents, managedSyncRecords
     }
 }
 
