@@ -58,6 +58,7 @@ final class MockCalendarStore: CalendarStoreProtocol {
     private(set) var eventsByCalendarId: [String: [MockCalendarEvent]] = [:]
 
     var requestCalendarAccessResult = true
+    var removeError: Error?
     var removedEventIds: [String] = []
     var savedCalendarIds: [String] = []
 
@@ -121,6 +122,9 @@ final class MockCalendarStore: CalendarStoreProtocol {
     }
 
     func remove(_ event: any CalendarEventProtocol) throws {
+        if let removeError {
+            throw removeError
+        }
         guard let eventId = event.eventIdentifier,
               let calendarId = event.calendar?.calendarIdentifier else { return }
         eventsByCalendarId[calendarId]?.removeAll { $0.eventIdentifier == eventId }

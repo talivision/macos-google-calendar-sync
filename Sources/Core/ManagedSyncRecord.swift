@@ -1,25 +1,25 @@
 import Foundation
 
-public enum ManagedSyncDirection: String, Codable, Equatable {
+public enum ManagedMirrorDirection: String, Codable, Equatable {
     case googleToICloud
     case icloudToGoogle
 }
 
-public struct ManagedSyncRecord: Codable, Equatable {
-    public var direction: ManagedSyncDirection
-    public var sourceCalendarId: String
-    public var sourceEventId: String
+public struct ManagedMirrorRecord: Codable, Equatable {
+    public var direction: ManagedMirrorDirection
+    public var sourceKey: String
     public var mirrorEventId: String
+    public var fingerprint: String
 
     public init(
-        direction: ManagedSyncDirection,
-        sourceCalendarId: String,
-        sourceEventId: String,
-        mirrorEventId: String
+        direction: ManagedMirrorDirection,
+        sourceKey: String,
+        mirrorEventId: String,
+        fingerprint: String
     ) {
         self.direction = direction
-        self.sourceCalendarId = sourceCalendarId
-        self.sourceEventId = sourceEventId
+        self.sourceKey = sourceKey
         self.mirrorEventId = mirrorEventId
+        self.fingerprint = fingerprint
     }
 }

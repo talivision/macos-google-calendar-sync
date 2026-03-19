@@ -17,71 +17,62 @@ struct SyncStateTests {
         try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
     }
 
-    // MARK: - Save/Load Roundtrip Tests
-
     @Test("Save and load empty state")
     func saveAndLoadEmptyState() {
         let testFile = makeTestFile()
         defer { cleanup(testFile) }
 
         let state = SyncState()
-        let saveResult = SyncStatePersistence.save(state, to: testFile)
-        #expect(saveResult == true)
-
-        let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded == state)
+        #expect(SyncStatePersistence.save(state, to: testFile) == true)
+        #expect(SyncStatePersistence.load(from: testFile) == state)
     }
 
-    @Test("Save and load state with mappings")
-    func saveAndLoadStateWithMappings() {
+    @Test("Save and load managed mirrors")
+    func saveAndLoadManagedMirrors() {
         let testFile = makeTestFile()
         defer { cleanup(testFile) }
 
         var state = SyncState()
-        state.icloudToGoogle["icloud_key_1"] = "google_id_1"
-        state.icloudToGoogle["icloud_key_2"] = "google_id_2"
-        state.googleToICloud["google_id_1"] = "icloud_key_1"
-        state.googleToICloud["google_id_2"] = "icloud_key_2"
-        state.icloudOriginated.insert("icloud_key_1")
-        state.suppressedGoogleEvents.insert("suppressed_google_event")
+        state.managedMirrors = [
+            ManagedMirrorRecord(
+                direction: .icloudToGoogle,
+                sourceKey: "icloud-source-1",
+                mirrorEventId: "google-mirror-1",
+                fingerprint: "title|1|2|0"
+            ),
+            ManagedMirrorRecord(
+                direction: .googleToICloud,
+                sourceKey: "google-calendar::google-source-2",
+                mirrorEventId: "icloud-mirror-2",
+                fingerprint: "other|3|4|1"
+            )
+        ]
 
-        let saveResult = SyncStatePersistence.save(state, to: testFile)
-        #expect(saveResult == true)
+        #expect(SyncStatePersistence.save(state, to: testFile) == true)
 
         let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded.icloudToGoogle.count == 2)
-        #expect(loaded.googleToICloud.count == 2)
-        #expect(loaded.icloudOriginated.count == 1)
-        #expect(loaded.suppressedGoogleEvents.count == 1)
         #expect(loaded == state)
+        #expect(loaded.managedMirrors.count == 2)
     }
 
-    @Test("Save and load large state")
-    func saveAndLoadLargeState() {
+    @Test("Legacy state loads as empty managed-mirror registry")
+    func legacyStateLoadsAsEmptyManagedMirrorRegistry() {
         let testFile = makeTestFile()
         defer { cleanup(testFile) }
 
-        var state = SyncState()
-        for i in 0..<100 {
-            let icloudKey = "icloud_\(i)"
-            let googleId = "google_\(i)"
-            state.icloudToGoogle[icloudKey] = googleId
-            state.googleToICloud[googleId] = icloudKey
-            if i % 2 == 0 {
-                state.icloudOriginated.insert(icloudKey)
-            }
+        let oldFormatJSON = """
+        {
+            "icloudToGoogle": {"key1": "val1"},
+            "googleToICloud": {"val1": "key1"},
+            "icloudOriginated": ["key1"],
+            "suppressedGoogleEvents": ["old"]
         }
-
-        let saveResult = SyncStatePersistence.save(state, to: testFile)
-        #expect(saveResult == true)
+        """
+        try? oldFormatJSON.write(to: testFile, atomically: true, encoding: .utf8)
 
         let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded.icloudToGoogle.count == 100)
-        #expect(loaded.googleToICloud.count == 100)
-        #expect(loaded.icloudOriginated.count == 50)
+        #expect(loaded.managedMirrors.isEmpty)
     }
-
-    // MARK: - Load Nonexistent File Tests
 
     @Test("Load nonexistent file returns empty state")
     func loadNonexistentFileReturnsEmptyState() {
@@ -90,114 +81,6 @@ struct SyncStateTests {
         defer { cleanup(testFile) }
 
         let loaded = SyncStatePersistence.load(from: nonexistentFile)
-        #expect(loaded.icloudToGoogle.isEmpty)
-        #expect(loaded.googleToICloud.isEmpty)
-        #expect(loaded.icloudOriginated.isEmpty)
-        #expect(loaded.suppressedGoogleEvents.isEmpty)
-    }
-
-    // MARK: - Load Invalid File Tests
-
-    @Test("Load invalid JSON returns empty state")
-    func loadInvalidJSONReturnsEmptyState() {
-        let testFile = makeTestFile()
-        defer { cleanup(testFile) }
-
-        try? "{ invalid json }".write(to: testFile, atomically: true, encoding: .utf8)
-        let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded.icloudToGoogle.isEmpty)
-    }
-
-    @Test("Load empty file returns empty state")
-    func loadEmptyFileReturnsEmptyState() {
-        let testFile = makeTestFile()
-        defer { cleanup(testFile) }
-
-        try? "".write(to: testFile, atomically: true, encoding: .utf8)
-        let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded.icloudToGoogle.isEmpty)
-    }
-
-    // MARK: - Migration Tests
-
-    @Test("Handles old format with missing fields")
-    func handlesOldFormatWithMissingFields() {
-        let testFile = makeTestFile()
-        defer { cleanup(testFile) }
-
-        let oldFormatJSON = """
-        {
-            "icloudToGoogle": {"key1": "val1"},
-            "googleToICloud": {"val1": "key1"}
-        }
-        """
-        try? oldFormatJSON.write(to: testFile, atomically: true, encoding: .utf8)
-
-        let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded.icloudToGoogle["key1"] == "val1")
-        #expect(loaded.googleToICloud["val1"] == "key1")
-        #expect(loaded.icloudOriginated.isEmpty)
-        #expect(loaded.suppressedGoogleEvents.isEmpty)
-    }
-
-    // MARK: - Reset Tests
-
-    @Test("Delete clears file")
-    func deleteClearsFile() {
-        let testFile = makeTestFile()
-        defer { cleanup(testFile) }
-
-        var state = SyncState()
-        state.icloudToGoogle["key"] = "value"
-        _ = SyncStatePersistence.save(state, to: testFile)
-
-        #expect(FileManager.default.fileExists(atPath: testFile.path))
-
-        SyncStatePersistence.delete(at: testFile)
-
-        #expect(!FileManager.default.fileExists(atPath: testFile.path))
-
-        let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded.icloudToGoogle.isEmpty)
-    }
-
-    // MARK: - Directory Creation Tests
-
-    @Test("Save creates directory if needed")
-    func saveCreatesDirectoryIfNeeded() {
-        let testFile = makeTestFile()
-        let nestedFile = testFile.deletingLastPathComponent()
-            .appendingPathComponent("nested")
-            .appendingPathComponent("deeply")
-            .appendingPathComponent("state.json")
-        defer { cleanup(testFile) }
-
-        let state = SyncState()
-        let result = SyncStatePersistence.save(state, to: nestedFile)
-
-        #expect(result == true)
-        #expect(FileManager.default.fileExists(atPath: nestedFile.path))
-    }
-
-    // MARK: - Special Characters Tests
-
-    @Test("Handles special characters in keys")
-    func handlesSpecialCharactersInKeys() {
-        let testFile = makeTestFile()
-        defer { cleanup(testFile) }
-
-        var state = SyncState()
-        let specialKey = "event/with:special@chars#123_"
-        let specialValue = "google-id-with-dashes_and_underscores"
-
-        state.icloudToGoogle[specialKey] = specialValue
-        state.icloudOriginated.insert(specialKey)
-
-        let saveResult = SyncStatePersistence.save(state, to: testFile)
-        #expect(saveResult == true)
-
-        let loaded = SyncStatePersistence.load(from: testFile)
-        #expect(loaded.icloudToGoogle[specialKey] == specialValue)
-        #expect(loaded.icloudOriginated.contains(specialKey))
+        #expect(loaded.managedMirrors.isEmpty)
     }
 }

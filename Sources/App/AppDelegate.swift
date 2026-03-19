@@ -8,14 +8,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var syncManager: SyncManager!
     private var syncTimer: Timer?
+    private var isSyncing: Bool = false
+    private var isDeletingOrphans: Bool = false
     private var lastSyncItem: NSMenuItem!
     private var statusMenuItem: NSMenuItem!
     private var autoSyncMenuItem: NSMenuItem!
     private var orphanMenuItem: NSMenuItem!
     private var errorMenuItem: NSMenuItem!
+    private var googleConnectMenuItem: NSMenuItem!
     private var hasErrorState: Bool = false
+    private var orphanDeletionWindow: NSWindow?
+    private var orphanDeletionStatusLabel: NSTextField?
+    private var orphanDeletionProgressLabel: NSTextField?
+    private var orphanDeletionProgressIndicator: NSProgressIndicator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        Logger.shared.minLevel = .debug
+        logDebug("Debug logging enabled")
+        #endif
+
         // Hide dock icon (menu bar only)
         NSApp.setActivationPolicy(.accessory)
 
@@ -27,6 +39,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         syncManager = SyncManager()
+        syncManager.onOrphanDeletionProgress = { [weak self] progress in
+            Task { @MainActor in
+                self?.updateOrphanDeletionProgress(progress)
+            }
+        }
 
         // Set up error logging callback
         Logger.shared.onError = { [weak self] message in
@@ -75,9 +92,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem.separator())
 
         // Google Account
-        let googleItem = NSMenuItem(title: "Connect Google Calendar...", action: #selector(connectGoogle), keyEquivalent: "g")
-        googleItem.target = self
-        menu.addItem(googleItem)
+        googleConnectMenuItem = NSMenuItem(title: "Connect Google Calendar...", action: #selector(connectGoogle), keyEquivalent: "g")
+        googleConnectMenuItem.target = self
+        menu.addItem(googleConnectMenuItem)
 
         // Google Calendar Selection
         let googleSelectItem = NSMenuItem(title: "Select Google Calendars...", action: #selector(selectGoogleCalendars), keyEquivalent: "")
@@ -156,6 +173,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatus() {
+        googleConnectMenuItem.title = syncManager.hasGoogleAuth
+            ? "Google Connected ✓"
+            : "Connect Google Calendar..."
+
         if syncManager.isConfigured {
             statusMenuItem.title = "Status: Ready"
             if let button = statusItem.button {
@@ -177,6 +198,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateOrphanMenuItem() {
+        if isDeletingOrphans {
+            orphanMenuItem.isHidden = false
+            orphanMenuItem.isEnabled = false
+            return
+        }
+
+        orphanMenuItem.isEnabled = true
         let count = syncManager.orphanCount
         if count > 0 {
             orphanMenuItem.title = "⚠️ \(count) orphaned event\(count == 1 ? "" : "s") - Delete..."
@@ -226,8 +254,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "Choose which Google calendars to sync.\nEvents will be synced to the 'Google Sync' calendar in iCloud."
 
         // Create scrollable view with checkboxes
-        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
-        let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: CGFloat(30 + calendars.count * 24)))
+        let scrollView = configuredPickerScrollView()
+        let contentView = pickerContentView(itemCount: calendars.count)
 
         // "All Calendars" checkbox
         let allCheckbox = NSButton(checkboxWithTitle: "All Google Calendars", target: nil, action: nil)
@@ -261,8 +289,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         objc_setAssociatedObject(allCheckbox, "checkboxes", checkboxes, .OBJC_ASSOCIATION_RETAIN)
 
         scrollView.documentView = contentView
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
 
         alert.accessoryView = scrollView
         alert.addButton(withTitle: "Save")
@@ -309,8 +335,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "Choose which calendars to sync with Google.\nEvents from Google will be added to the first selected calendar."
 
         // Create scrollable view with checkboxes
-        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
-        let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: CGFloat(30 + calendars.count * 24)))
+        let scrollView = configuredPickerScrollView()
+        let contentView = pickerContentView(itemCount: calendars.count)
 
         // "All Calendars" checkbox
         let allCheckbox = NSButton(checkboxWithTitle: "All iCloud Calendars", target: nil, action: nil)
@@ -344,8 +370,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         objc_setAssociatedObject(allCheckbox, "checkboxes", checkboxes, .OBJC_ASSOCIATION_RETAIN)
 
         scrollView.documentView = contentView
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
 
         alert.accessoryView = scrollView
         alert.addButton(withTitle: "Save")
@@ -379,12 +403,80 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func configuredPickerScrollView() -> NSScrollView {
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        scrollView.borderType = .bezelBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = false
+        scrollView.drawsBackground = false
+        scrollView.verticalScrollElasticity = .allowed
+        scrollView.scrollerStyle = .overlay
+        return scrollView
+    }
+
+    private func pickerContentView(itemCount: Int) -> NSView {
+        let height = max(200, CGFloat(30 + itemCount * 24))
+        return NSView(frame: NSRect(x: 0, y: 0, width: 280, height: height))
+    }
+
     @objc private func syncNow() {
+        guard !isDeletingOrphans else {
+            showAlert(title: "Delete In Progress", message: "Wait for orphan deletion to finish before starting another sync.")
+            return
+        }
         guard syncManager.isConfigured else {
             showAlert(title: "Not Configured", message: "Please connect Google Calendar and select an iCloud calendar first.")
             return
         }
+        runSync(triggeredByAutoSync: false)
+    }
 
+    @objc private func toggleAutoSync(_ sender: NSMenuItem) {
+        if syncManager.autoSyncEnabled {
+            stopAutoSync()
+        } else {
+            startAutoSync()
+        }
+    }
+
+    private func startAutoSync() {
+        syncManager.setAutoSyncEnabled(true)
+        autoSyncMenuItem.state = .on
+        syncTimer?.invalidate()
+        syncTimer = nil
+        runSync(triggeredByAutoSync: true)
+    }
+
+    private func stopAutoSync() {
+        syncTimer?.invalidate()
+        syncTimer = nil
+        syncManager.setAutoSyncEnabled(false)
+        autoSyncMenuItem.state = .off
+    }
+
+    private func scheduleNextAutoSync() {
+        guard syncManager.autoSyncEnabled, !isSyncing else { return }
+        syncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(syncManager.syncInterval), repeats: false) { [weak self] _ in
+            self?.syncTimer = nil
+            self?.runSync(triggeredByAutoSync: true)
+        }
+    }
+
+    private func runSync(triggeredByAutoSync: Bool) {
+        guard syncManager.isConfigured else { return }
+        guard !isDeletingOrphans else {
+            logDebug("[AutoSync] Skipping \(triggeredByAutoSync ? "automatic" : "manual") sync because orphan deletion is running")
+            if syncManager.autoSyncEnabled && triggeredByAutoSync {
+                scheduleNextAutoSync()
+            }
+            return
+        }
+        guard !isSyncing else {
+            logDebug("[AutoSync] Skipping \(triggeredByAutoSync ? "automatic" : "manual") sync because another sync is already running")
+            return
+        }
+
+        isSyncing = true
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "Syncing...")
         }
@@ -393,6 +485,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             let result = await syncManager.performSync()
             await MainActor.run {
+                isSyncing = false
                 updateLastSync()
                 switch result {
                 case .success:
@@ -400,33 +493,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 case .failure(let error):
                     showAlert(title: "Sync Failed", message: error.localizedDescription)
                 }
+                if syncManager.autoSyncEnabled {
+                    scheduleNextAutoSync()
+                }
             }
         }
-    }
-
-    @objc private func toggleAutoSync(_ sender: NSMenuItem) {
-        if syncTimer != nil {
-            stopAutoSync()
-        } else {
-            startAutoSync()
-        }
-    }
-
-    private func startAutoSync() {
-        guard syncTimer == nil else { return }
-        syncManager.setAutoSyncEnabled(true)
-        autoSyncMenuItem.state = .on
-        syncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(syncManager.syncInterval), repeats: true) { [weak self] _ in
-            self?.syncNow()
-        }
-        syncNow() // Initial sync
-    }
-
-    private func stopAutoSync() {
-        syncTimer?.invalidate()
-        syncTimer = nil
-        syncManager.setAutoSyncEnabled(false)
-        autoSyncMenuItem.state = .off
     }
 
     private func autoSyncMenuTitle() -> String {
@@ -453,12 +524,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Update auto-sync menu item title with new interval
         autoSyncMenuItem.title = autoSyncMenuTitle()
 
-        // Restart timer if running
-        if syncTimer != nil {
+        // Restart timer if running (reschedule with new interval from now)
+        if syncManager.autoSyncEnabled {
             syncTimer?.invalidate()
-            syncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(sender.tag), repeats: true) { [weak self] _ in
-                self?.syncNow()
-            }
+            syncTimer = nil
+            scheduleNextAutoSync()
         }
     }
 
@@ -476,7 +546,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func deleteOrphans() {
+    @MainActor @objc private func deleteOrphans() {
+        guard !isDeletingOrphans else { return }
+
         let icloudOrphans = syncManager.orphanedICloudEvents
         let googleOrphans = syncManager.orphanedGoogleEvents
 
@@ -526,14 +598,88 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else if response == .alertSecondButtonReturn {
             // Delete all
+            isDeletingOrphans = true
+            syncTimer?.invalidate()
+            syncTimer = nil
+            orphanMenuItem.title = "Deleting orphaned events..."
+            updateOrphanMenuItem()
+            showOrphanDeletionProgress(total: totalCount)
             Task {
                 let deleted = await syncManager.deleteOrphanedEvents()
                 await MainActor.run {
+                    isDeletingOrphans = false
+                    closeOrphanDeletionProgress()
                     showAlert(title: "Orphans Deleted", message: "Deleted \(deleted) orphaned event\(deleted == 1 ? "" : "s").")
                     updateOrphanMenuItem()
+                    if syncManager.autoSyncEnabled {
+                        scheduleNextAutoSync()
+                    }
                 }
             }
         }
+    }
+
+    @MainActor
+    private func showOrphanDeletionProgress(total: Int) {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 140),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Deleting Orphaned Events"
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        let contentView = NSView(frame: window.contentRect(forFrameRect: window.frame))
+
+        let statusLabel = NSTextField(labelWithString: "Preparing to delete orphaned events...")
+        statusLabel.frame = NSRect(x: 20, y: 90, width: 380, height: 22)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        contentView.addSubview(statusLabel)
+
+        let progressLabel = NSTextField(labelWithString: "Processed 0 / \(total)")
+        progressLabel.frame = NSRect(x: 20, y: 65, width: 380, height: 18)
+        progressLabel.textColor = .secondaryLabelColor
+        contentView.addSubview(progressLabel)
+
+        let progressIndicator = NSProgressIndicator(frame: NSRect(x: 20, y: 30, width: 380, height: 20))
+        progressIndicator.isIndeterminate = false
+        progressIndicator.minValue = 0
+        progressIndicator.maxValue = Double(max(total, 1))
+        progressIndicator.doubleValue = 0
+        contentView.addSubview(progressIndicator)
+
+        window.contentView = contentView
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        orphanDeletionWindow = window
+        orphanDeletionStatusLabel = statusLabel
+        orphanDeletionProgressLabel = progressLabel
+        orphanDeletionProgressIndicator = progressIndicator
+    }
+
+    @MainActor
+    private func updateOrphanDeletionProgress(_ progress: SyncManager.OrphanDeletionProgress) {
+        guard isDeletingOrphans else { return }
+
+        let currentTitle = progress.currentTitle.map { " '\($0)'" } ?? ""
+        orphanDeletionStatusLabel?.stringValue = "\(progress.phase)\(currentTitle)"
+        orphanDeletionProgressLabel?.stringValue = "Processed \(progress.processed) / \(progress.total), deleted \(progress.deleted)"
+        orphanDeletionProgressIndicator?.maxValue = Double(max(progress.total, 1))
+        orphanDeletionProgressIndicator?.doubleValue = Double(progress.processed)
+        orphanMenuItem.title = "Deleting orphaned events... \(progress.processed)/\(progress.total)"
+        updateOrphanMenuItem()
+    }
+
+    @MainActor
+    private func closeOrphanDeletionProgress() {
+        orphanDeletionWindow?.orderOut(nil)
+        orphanDeletionWindow = nil
+        orphanDeletionStatusLabel = nil
+        orphanDeletionProgressLabel = nil
+        orphanDeletionProgressIndicator = nil
     }
 
 

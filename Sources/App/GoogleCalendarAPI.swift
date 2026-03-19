@@ -5,6 +5,12 @@ import CalendarSyncCore
 class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
     /// Maximum results per page for event listing
     static let maxResultsPerPage = 2500
+    private static let writeRetryConfiguration = RetryConfiguration(
+        maxAttempts: 6,
+        initialDelay: 2.0,
+        multiplier: 2.0,
+        maxDelay: 120.0
+    )
 
     private let authManager: GoogleAuthManager
     private let baseUrl = "https://www.googleapis.com/calendar/v3"
@@ -170,7 +176,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
         let encoder = JSONEncoder()
         request.httpBody = try encoder.encode(event)
 
-        let (data, _) = try await RetryUtility.withRetryHTTP {
+        let (data, _) = try await RetryUtility.withRetryHTTP(configuration: Self.writeRetryConfiguration) {
             try await URLSession.shared.data(for: request)
         }
 
@@ -192,7 +198,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
-        let (data, _) = try await RetryUtility.withRetryHTTP {
+        let (data, _) = try await RetryUtility.withRetryHTTP(configuration: Self.writeRetryConfiguration) {
             try await URLSession.shared.data(for: request)
         }
 
@@ -212,7 +218,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 
         // Delete with retry, but accept 204 (success) and 410 (already deleted) as valid responses
-        try await RetryUtility.withRetry {
+        try await RetryUtility.withRetry(configuration: Self.writeRetryConfiguration) {
             let (data, response) = try await URLSession.shared.data(for: request)
 
             if let httpResponse = response as? HTTPURLResponse {

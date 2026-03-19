@@ -1,36 +1,20 @@
 import Foundation
 
-/// Represents the persistent state of sync mappings between iCloud and Google events
+/// Represents the persistent mirror ownership state for app-managed sync calendars.
 public struct SyncState: Codable, Equatable {
-    /// Maps iCloud sync keys to Google event IDs
-    public var icloudToGoogle: [String: String] = [:]
-
-    /// Maps Google event IDs to iCloud sync keys
-    public var googleToICloud: [String: String] = [:]
-
-    /// iCloud sync keys that originated from iCloud (not Google)
-    public var icloudOriginated: Set<String> = []
-
-    /// Google events user deleted from "Google" calendar - don't re-sync
-    public var suppressedGoogleEvents: Set<String> = []
-
-    /// Provenance for managed sync-calendar outputs so deselection can reconcile, not orphan.
-    public var managedSyncRecords: [ManagedSyncRecord] = []
+    /// Mirrors the app currently owns in the dedicated sync calendars.
+    public var managedMirrors: [ManagedMirrorRecord] = []
 
     public init() {}
 
-    // Custom decoding to handle missing fields with defaults
+    // Custom decoding to handle missing or legacy fields with defaults.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        icloudToGoogle = try container.decodeIfPresent([String: String].self, forKey: .icloudToGoogle) ?? [:]
-        googleToICloud = try container.decodeIfPresent([String: String].self, forKey: .googleToICloud) ?? [:]
-        icloudOriginated = try container.decodeIfPresent(Set<String>.self, forKey: .icloudOriginated) ?? []
-        suppressedGoogleEvents = try container.decodeIfPresent(Set<String>.self, forKey: .suppressedGoogleEvents) ?? []
-        managedSyncRecords = try container.decodeIfPresent([ManagedSyncRecord].self, forKey: .managedSyncRecords) ?? []
+        managedMirrors = try container.decodeIfPresent([ManagedMirrorRecord].self, forKey: .managedMirrors) ?? []
     }
 
     private enum CodingKeys: String, CodingKey {
-        case icloudToGoogle, googleToICloud, icloudOriginated, suppressedGoogleEvents, managedSyncRecords
+        case managedMirrors
     }
 }
 

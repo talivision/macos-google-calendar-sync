@@ -49,10 +49,24 @@ public enum RetryUtility {
     /// HTTP status codes that should NOT be retried (client errors)
     private static let nonRetryableStatusCodes: Set<Int> = [400, 403, 404, 410]
 
+    private static let googleRateLimitMarkers = [
+        "\"reason\": \"rateLimitExceeded\"",
+        "\"reason\":\"rateLimitExceeded\"",
+        "\"reason\": \"userRateLimitExceeded\"",
+        "\"reason\":\"userRateLimitExceeded\"",
+        "Rate Limit Exceeded",
+        "User Rate Limit Exceeded"
+    ]
+
+    private static func isGoogleRateLimitError(_ httpError: HTTPError) -> Bool {
+        guard httpError.statusCode == 403 else { return false }
+        return googleRateLimitMarkers.contains { httpError.message.contains($0) }
+    }
+
     /// Determines if an error is retryable based on HTTP status code
     public static func isRetryable(_ error: Error) -> Bool {
         if let httpError = error as? HTTPError {
-            return retryableStatusCodes.contains(httpError.statusCode)
+            return retryableStatusCodes.contains(httpError.statusCode) || isGoogleRateLimitError(httpError)
         }
 
         // Check for URLError network issues that are worth retrying
@@ -89,7 +103,8 @@ public enum RetryUtility {
 
                 // Don't retry non-retryable errors
                 if let httpError = error as? HTTPError,
-                   nonRetryableStatusCodes.contains(httpError.statusCode) {
+                   nonRetryableStatusCodes.contains(httpError.statusCode),
+                   !isGoogleRateLimitError(httpError) {
                     throw error
                 }
 

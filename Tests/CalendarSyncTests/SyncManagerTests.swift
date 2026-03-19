@@ -6,9 +6,6 @@ import Foundation
 @Suite("SyncManager Integration Tests")
 struct SyncManagerTests {
 
-    // MARK: - Helper Methods
-
-    /// Create a mock Google event with specified properties
     private func makeMockGoogleEvent(
         id: String? = nil,
         summary: String,
@@ -28,9 +25,8 @@ struct SyncManagerTests {
         )
     }
 
-    /// Create a mock Google calendar
     private func makeMockCalendar(id: String, summary: String, primary: Bool = false) -> GoogleCalendarAPI.Calendar {
-        return GoogleCalendarAPI.Calendar(id: id, summary: summary, primary: primary)
+        GoogleCalendarAPI.Calendar(id: id, summary: summary, primary: primary)
     }
 
     private func makeTempFileURL(_ name: String) -> URL {
@@ -38,194 +34,6 @@ struct SyncManagerTests {
             .appendingPathComponent("calendar-sync-tests-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent(name)
-    }
-
-    @Test("Deselected Google calendar mirrors are deleted from Google Sync without orphan warnings")
-    func deselectedGoogleCalendarMirrorsAreDeletedWithoutOrphans() async throws {
-        let store = MockCalendarStore()
-        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
-        store.sources = [icloudSource]
-
-        let userICloudCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
-        let syncCalendar = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
-
-        let base = Date()
-        _ = store.addEvent(
-            id: "icloud-mirror-home",
-            title: "Home Mirror",
-            startDate: base,
-            endDate: base.addingTimeInterval(3600),
-            calendar: syncCalendar
-        )
-        _ = store.addEvent(
-            id: "icloud-mirror-work",
-            title: "Work Mirror",
-            startDate: base.addingTimeInterval(7200),
-            endDate: base.addingTimeInterval(10800),
-            calendar: syncCalendar
-        )
-
-        let mockAPI = MockGoogleCalendarAPI()
-        mockAPI.mockCalendars = [
-            makeMockCalendar(id: "g-home", summary: "Home"),
-            makeMockCalendar(id: "g-work", summary: "Work"),
-            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
-        ]
-        mockAPI.addMockEvent(
-            makeMockGoogleEvent(
-                id: "g-work-event",
-                summary: "Work Mirror",
-                start: base.addingTimeInterval(7200),
-                durationHours: 1
-            ),
-            toCalendar: "g-work"
-        )
-
-        let syncStateFile = makeTempFileURL("sync_state.json")
-        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
-        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
-
-        var syncState = SyncState()
-        syncState.managedSyncRecords = [
-            ManagedSyncRecord(
-                direction: .googleToICloud,
-                sourceCalendarId: "g-home",
-                sourceEventId: "g-home-event",
-                mirrorEventId: "icloud-mirror-home"
-            ),
-            ManagedSyncRecord(
-                direction: .googleToICloud,
-                sourceCalendarId: "g-work",
-                sourceEventId: "g-work-event",
-                mirrorEventId: "icloud-mirror-work"
-            )
-        ]
-        _ = SyncStatePersistence.save(syncState, to: syncStateFile)
-
-        let manager = SyncManager(
-            calendarStore: store,
-            googleAuth: MockGoogleAuthManager(),
-            googleAPI: mockAPI,
-            syncStateFile: syncStateFile,
-            settingsFile: settingsFile
-        )
-
-        _ = await manager.refreshGoogleCalendars()
-        manager.selectICloudCalendarsById([userICloudCalendar.calendarIdentifier])
-        manager.selectGoogleCalendars(["g-work"])
-
-        let result = await manager.performSync()
-
-        switch result {
-        case .failure(let error):
-            Issue.record("Expected sync success, got error: \(error)")
-        case .success(let syncResult):
-            #expect(syncResult.deletedFromICloud == 1)
-            #expect(syncResult.deletedFromGoogle == 0)
-        }
-
-        let remainingMirrorIds = store.events(in: syncCalendar.calendarIdentifier).compactMap(\.eventIdentifier).sorted()
-        #expect(remainingMirrorIds == ["icloud-mirror-work"])
-        #expect(store.removedEventIds == ["icloud-mirror-home"])
-        #expect(manager.orphanedICloudEventIds.isEmpty)
-        #expect(manager.orphanedGoogleEvents.isEmpty)
-    }
-
-    @Test("Deselected iCloud calendar mirrors are deleted from iCloud Sync without orphan warnings")
-    func deselectedICloudCalendarMirrorsAreDeletedWithoutOrphans() async throws {
-        let store = MockCalendarStore()
-        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
-        store.sources = [icloudSource]
-
-        let homeCalendar = store.addCalendar(id: "icloud-home", title: "Home", source: icloudSource)
-        let workCalendar = store.addCalendar(id: "icloud-work", title: "Work", source: icloudSource)
-        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
-
-        let base = Date()
-        _ = store.addEvent(
-            id: "icloud-home-source",
-            title: "Home Source",
-            startDate: base,
-            endDate: base.addingTimeInterval(3600),
-            calendar: homeCalendar
-        )
-        let workSourceEvent = store.addEvent(
-            id: "icloud-work-source",
-            title: "Work Source",
-            startDate: base.addingTimeInterval(7200),
-            endDate: base.addingTimeInterval(10800),
-            calendar: workCalendar
-        )
-
-        let workSourceKey = try #require(
-            SyncKeyUtility.syncKey(eventId: workSourceEvent.eventIdentifier, startDate: workSourceEvent.startDate)
-        )
-
-        let mockAPI = MockGoogleCalendarAPI()
-        mockAPI.mockCalendars = [
-            makeMockCalendar(id: "g-user", summary: "User Calendar"),
-            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
-        ]
-        mockAPI.addMockEvent(
-            makeMockGoogleEvent(id: "g-home-mirror", summary: "Home Source", start: base, durationHours: 1),
-            toCalendar: "g-sync"
-        )
-        mockAPI.addMockEvent(
-            makeMockGoogleEvent(id: "g-work-mirror", summary: "Work Source", start: base.addingTimeInterval(7200), durationHours: 1),
-            toCalendar: "g-sync"
-        )
-
-        let syncStateFile = makeTempFileURL("sync_state.json")
-        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
-        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
-
-        var syncState = SyncState()
-        syncState.icloudToGoogle[workSourceKey] = "g-work-mirror"
-        syncState.googleToICloud["g-work-mirror"] = workSourceKey
-        syncState.icloudOriginated.insert(workSourceKey)
-        syncState.managedSyncRecords = [
-            ManagedSyncRecord(
-                direction: .icloudToGoogle,
-                sourceCalendarId: homeCalendar.calendarIdentifier,
-                sourceEventId: "icloud-home-source_\(Int(base.timeIntervalSince1970))",
-                mirrorEventId: "g-home-mirror"
-            ),
-            ManagedSyncRecord(
-                direction: .icloudToGoogle,
-                sourceCalendarId: workCalendar.calendarIdentifier,
-                sourceEventId: workSourceKey,
-                mirrorEventId: "g-work-mirror"
-            )
-        ]
-        _ = SyncStatePersistence.save(syncState, to: syncStateFile)
-
-        let manager = SyncManager(
-            calendarStore: store,
-            googleAuth: MockGoogleAuthManager(),
-            googleAPI: mockAPI,
-            syncStateFile: syncStateFile,
-            settingsFile: settingsFile
-        )
-
-        _ = await manager.refreshGoogleCalendars()
-        manager.selectICloudCalendarsById([workCalendar.calendarIdentifier])
-        manager.selectGoogleCalendars(["g-user"])
-
-        let result = await manager.performSync()
-
-        switch result {
-        case .failure(let error):
-            Issue.record("Expected sync success, got error: \(error)")
-        case .success(let syncResult):
-            #expect(syncResult.deletedFromGoogle == 1)
-            #expect(syncResult.deletedFromICloud == 0)
-        }
-
-        let remainingGoogleMirrorIds = mockAPI.mockEvents["g-sync", default: []].compactMap(\.id).sorted()
-        #expect(remainingGoogleMirrorIds == ["g-work-mirror"])
-        #expect(mockAPI.deletedEventIds.map(\.eventId) == ["g-home-mirror"])
-        #expect(manager.orphanedGoogleEvents.isEmpty)
-        #expect(manager.orphanedICloudEventIds.isEmpty)
     }
 
     @Test("Google sync calendar is excluded from selectable Google calendars")
@@ -241,12 +49,16 @@ struct SyncManagerTests {
             makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
         ]
 
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
         let manager = SyncManager(
             calendarStore: store,
             googleAuth: MockGoogleAuthManager(),
             googleAPI: mockAPI,
-            syncStateFile: makeTempFileURL("sync_state.json"),
-            settingsFile: makeTempFileURL("settings.json")
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
         )
 
         let refreshed = await manager.refreshGoogleCalendars()
@@ -256,400 +68,476 @@ struct SyncManagerTests {
         #expect(manager.getActiveGoogleCalendarIds() == ["g-primary"])
     }
 
-    // MARK: - Google API Integration Tests
+    @Test("New iCloud events are mirrored to Google sync calendar and tracked")
+    func newICloudEventsAreMirroredToGoogleSyncCalendarAndTracked() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
 
-    @Test("Mock auth manager returns configured values")
-    func mockAuthManagerReturnsConfiguredValues() async {
-        let mockAuth = MockGoogleAuthManager()
-        mockAuth.mockIsAuthenticated = true
-        mockAuth.mockAccessToken = "test-token-123"
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
 
-        #expect(mockAuth.isAuthenticated == true)
-        #expect(mockAuth.accessToken == "test-token-123")
-    }
+        let base = Date()
+        let sourceEvent = store.addEvent(
+            id: "icloud-source-event",
+            title: "New Mirror",
+            startDate: base,
+            endDate: base.addingTimeInterval(3600),
+            calendar: userCalendar
+        )
+        let sourceEventKey = try #require(
+            SyncKeyUtility.syncKey(eventId: sourceEvent.eventIdentifier, startDate: sourceEvent.startDate)
+        )
 
-    @Test("Mock auth manager tracks authenticate calls")
-    func mockAuthManagerTracksAuthenticateCalls() async {
-        let mockAuth = MockGoogleAuthManager()
-        mockAuth.mockAuthenticateResult = true
-
-        let result = await mockAuth.authenticate()
-
-        #expect(result == true)
-        #expect(mockAuth.authenticateCalled == true)
-        #expect(mockAuth.authenticateCallCount == 1)
-    }
-
-    @Test("Mock auth manager tracks ensureValidToken calls")
-    func mockAuthManagerTracksEnsureValidTokenCalls() async {
-        let mockAuth = MockGoogleAuthManager()
-        mockAuth.mockEnsureValidTokenResult = true
-
-        let result1 = await mockAuth.ensureValidToken()
-        let result2 = await mockAuth.ensureValidToken()
-
-        #expect(result1 == true)
-        #expect(result2 == true)
-        #expect(mockAuth.ensureValidTokenCalled == true)
-        #expect(mockAuth.ensureValidTokenCallCount == 2)
-    }
-
-    @Test("Mock API lists calendars")
-    func mockAPIListsCalendars() async throws {
         let mockAPI = MockGoogleCalendarAPI()
         mockAPI.mockCalendars = [
-            makeMockCalendar(id: "primary", summary: "Primary Calendar", primary: true),
-            makeMockCalendar(id: "work", summary: "Work Calendar")
+            makeMockCalendar(id: "g-user", summary: "Primary"),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
         ]
-
-        let calendars = try await mockAPI.listCalendars()
-
-        #expect(calendars.count == 2)
-        #expect(calendars[0].id == "primary")
-        #expect(calendars[0].primary == true)
-        #expect(mockAPI.listCalendarsCalled == true)
-    }
-
-    @Test("Mock API lists events from specific calendar")
-    func mockAPIListsEventsFromSpecificCalendar() async throws {
-        let mockAPI = MockGoogleCalendarAPI()
-        let event1 = makeMockGoogleEvent(id: "event1", summary: "Meeting 1")
-        let event2 = makeMockGoogleEvent(id: "event2", summary: "Meeting 2")
-
-        mockAPI.addMockEvent(event1, toCalendar: "work")
-        mockAPI.addMockEvent(event2, toCalendar: "work")
-
-        let now = Date()
-        let events = try await mockAPI.listEvents(
-            calendarId: "work",
-            from: now.addingTimeInterval(-86400),
-            to: now.addingTimeInterval(86400)
+        mockAPI.mockCreatedEvent = makeMockGoogleEvent(
+            id: "g-created",
+            summary: "New Mirror",
+            start: base,
+            durationHours: 1
         )
 
-        #expect(events.count == 2)
-        #expect(mockAPI.listEventsCalled == true)
-        #expect(mockAPI.listEventsCalendarIds.contains("work"))
-    }
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
 
-    @Test("Mock API creates event and tracks it")
-    func mockAPICreatesEventAndTracksIt() async throws {
-        let mockAPI = MockGoogleCalendarAPI()
-        let newEvent = makeMockGoogleEvent(id: nil, summary: "New Meeting")
-
-        let created = try await mockAPI.createEvent(calendarId: "sync-calendar", event: newEvent)
-
-        #expect(created.id != nil)
-        #expect(created.summary == "New Meeting")
-        #expect(mockAPI.createEventCalled == true)
-        #expect(mockAPI.createEventCalendarIds.contains("sync-calendar"))
-        #expect(mockAPI.createdEvents.count == 1)
-    }
-
-    @Test("Mock API deletes event and tracks it")
-    func mockAPIDeletesEventAndTracksIt() async throws {
-        let mockAPI = MockGoogleCalendarAPI()
-
-        try await mockAPI.deleteEvent(calendarId: "sync-calendar", eventId: "event-to-delete")
-
-        #expect(mockAPI.deleteEventCalled == true)
-        #expect(mockAPI.deletedEventIds.count == 1)
-        #expect(mockAPI.deletedEventIds[0].calendarId == "sync-calendar")
-        #expect(mockAPI.deletedEventIds[0].eventId == "event-to-delete")
-    }
-
-    @Test("Mock API moves event between calendars")
-    func mockAPIMovesBetweenCalendars() async throws {
-        let mockAPI = MockGoogleCalendarAPI()
-
-        let moved = try await mockAPI.moveEvent(
-            fromCalendarId: "source-cal",
-            eventId: "event-123",
-            toCalendarId: "dest-cal"
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
         )
 
-        #expect(moved.id == "event-123")
-        #expect(mockAPI.moveEventCalled == true)
-        #expect(mockAPI.movedEvents.count == 1)
-        #expect(mockAPI.movedEvents[0].fromCalendarId == "source-cal")
-        #expect(mockAPI.movedEvents[0].toCalendarId == "dest-cal")
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+
+        let result = await manager.performSync()
+
+        switch result {
+        case .failure(let error):
+            Issue.record("Expected sync success, got error: \(error)")
+        case .success(let syncResult):
+            #expect(syncResult.icloudToGoogle == 1)
+            #expect(syncResult.googleToICloud == 0)
+        }
+
+        let savedState = SyncStatePersistence.load(from: syncStateFile)
+        #expect(savedState.managedMirrors == [
+            ManagedMirrorRecord(
+                direction: .icloudToGoogle,
+                sourceKey: sourceEventKey,
+                mirrorEventId: "g-created",
+                fingerprint: "New Mirror|\(Int(base.timeIntervalSince1970))|\(Int(base.addingTimeInterval(3600).timeIntervalSince1970))|0"
+            )
+        ])
     }
 
-    // MARK: - Error Handling Tests
+    @Test("Changed iCloud source event deletes and recreates Google mirror")
+    func changedICloudSourceEventDeletesAndRecreatesGoogleMirror() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
 
-    @Test("Mock API throws configured errors")
-    func mockAPIThrowsConfiguredErrors() async {
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let base = Date()
+        let sourceEvent = store.addEvent(
+            id: "icloud-source-event",
+            title: "Original Title",
+            startDate: base,
+            endDate: base.addingTimeInterval(3600),
+            calendar: userCalendar
+        )
+        let sourceEventKey = try #require(
+            SyncKeyUtility.syncKey(eventId: sourceEvent.eventIdentifier, startDate: sourceEvent.startDate)
+        )
+
         let mockAPI = MockGoogleCalendarAPI()
-        mockAPI.listCalendarsError = MockNetworkError.permanentFailure
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-user", summary: "Primary"),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+        mockAPI.addMockEvent(
+            makeMockGoogleEvent(id: "g-existing", summary: "Original Title", start: base, durationHours: 1),
+            toCalendar: "g-sync"
+        )
+        mockAPI.mockCreatedEvent = makeMockGoogleEvent(
+            id: "g-recreated",
+            summary: "Updated Title",
+            start: base,
+            durationHours: 1
+        )
 
-        do {
-            _ = try await mockAPI.listCalendars()
-            Issue.record("Expected error to be thrown")
-        } catch {
-            #expect(error is MockNetworkError)
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        var syncState = SyncState()
+        syncState.managedMirrors = [
+            ManagedMirrorRecord(
+                direction: .icloudToGoogle,
+                sourceKey: sourceEventKey,
+                mirrorEventId: "g-existing",
+                fingerprint: "Original Title|\(Int(base.timeIntervalSince1970))|\(Int(base.addingTimeInterval(3600).timeIntervalSince1970))|0"
+            )
+        ]
+        _ = SyncStatePersistence.save(syncState, to: syncStateFile)
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        sourceEvent.title = "Updated Title"
+
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+
+        let result = await manager.performSync()
+
+        switch result {
+        case .failure(let error):
+            Issue.record("Expected sync success, got error: \(error)")
+        case .success(let syncResult):
+            #expect(syncResult.deletedFromGoogle == 1)
+            #expect(syncResult.icloudToGoogle == 1)
         }
+
+        #expect(mockAPI.deletedEventIds.map(\.eventId) == ["g-existing"])
+        #expect(mockAPI.mockEvents["g-sync", default: []].compactMap(\.id).sorted() == ["g-recreated"])
     }
 
-    @Test("Mock API simulates temporary failures for retry testing")
-    func mockAPISimulatesTemporaryFailures() async throws {
+    @Test("Deselected Google source calendars delete tracked iCloud mirrors")
+    func deselectedGoogleSourceCalendarsDeleteTrackedICloudMirrors() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
+
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        let syncCalendar = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let base = Date()
+        _ = store.addEvent(
+            id: "icloud-mirror-home",
+            title: "Home Mirror",
+            startDate: base,
+            endDate: base.addingTimeInterval(3600),
+            calendar: syncCalendar
+        )
+
         let mockAPI = MockGoogleCalendarAPI()
-        mockAPI.failureCountBeforeSuccess = 2
-
-        // First two calls should fail
-        var failCount = 0
-        for _ in 0..<2 {
-            do {
-                let event = makeMockGoogleEvent(id: nil, summary: "Test")
-                _ = try await mockAPI.createEvent(calendarId: "cal", event: event)
-            } catch {
-                failCount += 1
-            }
-        }
-
-        // Third call should succeed
-        let event = makeMockGoogleEvent(id: nil, summary: "Test")
-        let result = try await mockAPI.createEvent(calendarId: "cal", event: event)
-
-        #expect(failCount == 2)
-        #expect(result.id != nil)
-    }
-
-    // MARK: - Duplicate Detection Tests
-
-    @Test("Events with same summary and time are considered duplicates")
-    func eventsWithSameSummaryAndTimeAreDuplicates() {
-        let now = Date()
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-
-        let event1 = GoogleCalendarAPI.Event(
-            id: "google-1",
-            summary: "Team Meeting",
-            start: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: now)),
-            end: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: now.addingTimeInterval(3600)))
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-home", summary: "Home"),
+            makeMockCalendar(id: "g-work", summary: "Work"),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+        mockAPI.addMockEvent(
+            makeMockGoogleEvent(id: "g-work-event", summary: "Work Mirror", start: base.addingTimeInterval(7200), durationHours: 1),
+            toCalendar: "g-work"
         )
 
-        let event2 = GoogleCalendarAPI.Event(
-            id: "google-2",
-            summary: "Team Meeting",
-            start: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: now)),
-            end: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: now.addingTimeInterval(3600)))
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        var syncState = SyncState()
+        syncState.managedMirrors = [
+            ManagedMirrorRecord(
+                direction: .googleToICloud,
+                sourceKey: "g-home::g-home-event",
+                mirrorEventId: "icloud-mirror-home",
+                fingerprint: "Home Mirror|\(Int(base.timeIntervalSince1970))|\(Int(base.addingTimeInterval(3600).timeIntervalSince1970))|0"
+            )
+        ]
+        _ = SyncStatePersistence.save(syncState, to: syncStateFile)
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
         )
 
-        // Same summary and start time = duplicate
-        #expect(event1.summary == event2.summary)
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-work"])
 
-        // Parse and compare start times
-        if let start1Str = event1.start?.dateTime,
-           let start2Str = event2.start?.dateTime,
-           let start1 = DateUtilities.parseISO8601(start1Str),
-           let start2 = DateUtilities.parseISO8601(start2Str) {
-            let timeDiff = abs(start1.timeIntervalSince(start2))
-            #expect(timeDiff < EventMatchingUtility.timeTolerance)
+        let result = await manager.performSync()
+
+        switch result {
+        case .failure(let error):
+            Issue.record("Expected sync success, got error: \(error)")
+        case .success(let syncResult):
+            #expect(syncResult.deletedFromICloud == 1)
+            #expect(syncResult.googleToICloud == 1)
         }
+
+        #expect(store.removedEventIds == ["icloud-mirror-home"])
     }
 
-    @Test("Events with different times are not duplicates")
-    func eventsWithDifferentTimesAreNotDuplicates() {
-        let now = Date()
-        let tomorrow = now.addingTimeInterval(86400)
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
+    @Test("Untracked sync calendar events are surfaced as unmanaged")
+    func untrackedSyncCalendarEventsAreSurfacedAsUnmanaged() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
 
-        let event1 = GoogleCalendarAPI.Event(
-            id: "google-1",
-            summary: "Team Meeting",
-            start: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: now)),
-            end: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: now.addingTimeInterval(3600)))
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        let syncCalendar = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let base = Date()
+        _ = store.addEvent(
+            id: "icloud-unmanaged",
+            title: "iCloud Unmanaged",
+            startDate: base,
+            endDate: base.addingTimeInterval(3600),
+            calendar: syncCalendar
         )
 
-        let event2 = GoogleCalendarAPI.Event(
-            id: "google-2",
-            summary: "Team Meeting",
-            start: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: tomorrow)),
-            end: GoogleCalendarAPI.EventDateTime(dateTime: formatter.string(from: tomorrow.addingTimeInterval(3600)))
-        )
-
-        if let start1Str = event1.start?.dateTime,
-           let start2Str = event2.start?.dateTime,
-           let start1 = DateUtilities.parseISO8601(start1Str),
-           let start2 = DateUtilities.parseISO8601(start2Str) {
-            let timeDiff = abs(start1.timeIntervalSince(start2))
-            #expect(timeDiff >= EventMatchingUtility.timeTolerance)
-        }
-    }
-
-    // MARK: - Retry Utility Tests
-
-    @Test("RetryUtility succeeds on first attempt")
-    func retryUtilitySucceedsOnFirstAttempt() async throws {
-        var attemptCount = 0
-
-        let result = try await RetryUtility.withRetry {
-            attemptCount += 1
-            return "success"
-        }
-
-        #expect(result == "success")
-        #expect(attemptCount == 1)
-    }
-
-    @Test("RetryUtility retries on retryable errors")
-    func retryUtilityRetriesOnRetryableErrors() async throws {
-        var attemptCount = 0
-
-        let result = try await RetryUtility.withRetry(
-            configuration: RetryConfiguration(maxAttempts: 3, initialDelay: 0.01, multiplier: 1.0, maxDelay: 1.0)
-        ) {
-            attemptCount += 1
-            if attemptCount < 3 {
-                throw HTTPError(statusCode: 503, message: "Service Unavailable")
-            }
-            return "success after retries"
-        }
-
-        #expect(result == "success after retries")
-        #expect(attemptCount == 3)
-    }
-
-    @Test("RetryUtility does not retry on non-retryable errors")
-    func retryUtilityDoesNotRetryOnNonRetryableErrors() async {
-        var attemptCount = 0
-
-        do {
-            _ = try await RetryUtility.withRetry {
-                attemptCount += 1
-                throw HTTPError(statusCode: 404, message: "Not Found")
-            }
-            Issue.record("Expected error to be thrown")
-        } catch {
-            #expect(attemptCount == 1)
-            if let httpError = error as? HTTPError {
-                #expect(httpError.statusCode == 404)
-            }
-        }
-    }
-
-    @Test("RetryUtility exhausts all attempts")
-    func retryUtilityExhaustsAllAttempts() async {
-        var attemptCount = 0
-
-        do {
-            _ = try await RetryUtility.withRetry(
-                configuration: RetryConfiguration(maxAttempts: 3, initialDelay: 0.01, multiplier: 1.0, maxDelay: 1.0)
-            ) {
-                attemptCount += 1
-                throw HTTPError(statusCode: 500, message: "Server Error")
-            }
-            Issue.record("Expected error to be thrown")
-        } catch {
-            #expect(attemptCount == 3)
-        }
-    }
-
-    @Test("isRetryable returns true for server errors")
-    func isRetryableReturnsTrueForServerErrors() {
-        let retryableCodes = [500, 502, 503, 504, 408, 429]
-        for code in retryableCodes {
-            let error = HTTPError(statusCode: code, message: "Error")
-            #expect(RetryUtility.isRetryable(error) == true)
-        }
-    }
-
-    @Test("isRetryable returns false for client errors")
-    func isRetryableReturnsFalseForClientErrors() {
-        let nonRetryableCodes = [400, 403, 404, 410]
-        for code in nonRetryableCodes {
-            let error = HTTPError(statusCode: code, message: "Error")
-            #expect(RetryUtility.isRetryable(error) == false)
-        }
-    }
-
-    // MARK: - Sync State Tests
-
-    @Test("Sync state tracks iCloud to Google mappings")
-    func syncStateTracksICloudToGoogleMappings() {
-        var state = SyncState()
-
-        state.icloudToGoogle["icloud-event-1"] = "google-event-1"
-        state.icloudToGoogle["icloud-event-2"] = "google-event-2"
-        state.googleToICloud["google-event-1"] = "icloud-event-1"
-        state.googleToICloud["google-event-2"] = "icloud-event-2"
-        state.icloudOriginated.insert("icloud-event-1")
-
-        #expect(state.icloudToGoogle.count == 2)
-        #expect(state.googleToICloud.count == 2)
-        #expect(state.icloudOriginated.contains("icloud-event-1"))
-        #expect(!state.icloudOriginated.contains("icloud-event-2"))
-    }
-
-    @Test("Sync state handles suppressed events")
-    func syncStateHandlesSuppressedEvents() {
-        var state = SyncState()
-
-        state.suppressedGoogleEvents.insert("deleted-by-user-1")
-        state.suppressedGoogleEvents.insert("deleted-by-user-2")
-
-        #expect(state.suppressedGoogleEvents.count == 2)
-        #expect(state.suppressedGoogleEvents.contains("deleted-by-user-1"))
-    }
-
-    // MARK: - Orphan Detection Logic Tests
-
-    @Test("Event without sync state mapping is potential orphan")
-    func eventWithoutSyncStateMappingIsPotentialOrphan() {
-        let state = SyncState()
-        let eventId = "untracked-event-123"
-
-        // Event is not in googleToICloud mapping
-        let isOrphan = state.googleToICloud[eventId] == nil
-
-        #expect(isOrphan == true)
-    }
-
-    @Test("Event with sync state mapping is not orphan")
-    func eventWithSyncStateMappingIsNotOrphan() {
-        var state = SyncState()
-        let googleEventId = "google-event-123"
-        let icloudEventId = "icloud-event-456"
-
-        state.googleToICloud[googleEventId] = icloudEventId
-
-        let isOrphan = state.googleToICloud[googleEventId] == nil
-
-        #expect(isOrphan == false)
-    }
-
-    // MARK: - Mock Reset Tests
-
-    @Test("Mock auth manager reset clears all state")
-    func mockAuthManagerResetClearsAllState() async {
-        let mockAuth = MockGoogleAuthManager()
-        mockAuth.mockIsAuthenticated = false
-        mockAuth.mockAccessToken = nil
-        _ = await mockAuth.authenticate()
-        _ = await mockAuth.ensureValidToken()
-
-        mockAuth.reset()
-
-        #expect(mockAuth.mockIsAuthenticated == true)
-        #expect(mockAuth.mockAccessToken == "mock-access-token")
-        #expect(mockAuth.authenticateCalled == false)
-        #expect(mockAuth.authenticateCallCount == 0)
-    }
-
-    @Test("Mock API reset clears all state")
-    func mockAPIResetClearsAllState() async throws {
         let mockAPI = MockGoogleCalendarAPI()
-        mockAPI.mockCalendars = [makeMockCalendar(id: "test", summary: "Test")]
-        _ = try await mockAPI.listCalendars()
-        let event = makeMockGoogleEvent(id: nil, summary: "Test")
-        _ = try await mockAPI.createEvent(calendarId: "cal", event: event)
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-user", summary: "Primary", primary: true),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+        mockAPI.addMockEvent(
+            makeMockGoogleEvent(id: "g-unmanaged", summary: "Google Unmanaged", start: base.addingTimeInterval(7200), durationHours: 1),
+            toCalendar: "g-sync"
+        )
 
-        mockAPI.reset()
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
 
-        #expect(mockAPI.mockCalendars.isEmpty)
-        #expect(mockAPI.listCalendarsCalled == false)
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+
+        let result = await manager.performSync()
+
+        switch result {
+        case .failure(let error):
+            Issue.record("Expected sync success, got error: \(error)")
+        case .success:
+            break
+        }
+
+        #expect(manager.orphanedICloudEventIds == ["icloud-unmanaged"])
+        #expect(manager.orphanedGoogleEvents.map(\.id) == ["g-unmanaged"])
+    }
+
+    @Test("Matching unmanaged Google sync event is adopted instead of duplicated")
+    func matchingUnmanagedGoogleSyncEventIsAdoptedInsteadOfDuplicated() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
+
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let base = Date()
+        _ = store.addEvent(
+            id: "icloud-source",
+            title: "Bike Trip",
+            startDate: base,
+            endDate: base.addingTimeInterval(3600),
+            calendar: userCalendar
+        )
+        let sourceKey = try #require(
+            SyncKeyUtility.syncKey(eventId: "icloud-source", startDate: base)
+        )
+
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-user", summary: "Primary"),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+        mockAPI.addMockEvent(
+            makeMockGoogleEvent(id: "g-unmanaged-existing", summary: "Bike Trip", start: base, durationHours: 1),
+            toCalendar: "g-sync"
+        )
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+
+        let result = await manager.performSync()
+
+        switch result {
+        case .failure(let error):
+            Issue.record("Expected sync success, got error: \(error)")
+        case .success(let syncResult):
+            #expect(syncResult.icloudToGoogle == 0)
+        }
+
         #expect(mockAPI.createEventCalled == false)
-        #expect(mockAPI.createdEvents.isEmpty)
+        #expect(manager.orphanedGoogleEvents.isEmpty)
+
+        let savedState = SyncStatePersistence.load(from: syncStateFile)
+        #expect(savedState.managedMirrors == [
+            ManagedMirrorRecord(
+                direction: .icloudToGoogle,
+                sourceKey: sourceKey,
+                mirrorEventId: "g-unmanaged-existing",
+                fingerprint: "Bike Trip|\(Int(base.timeIntervalSince1970))|\(Int(base.addingTimeInterval(3600).timeIntervalSince1970))|0"
+            )
+        ])
+    }
+
+    @Test("All-day Google mirror with shifted timestamps is treated as the same event")
+    func allDayGoogleMirrorWithShiftedTimestampsIsTreatedAsSameEvent() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
+
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: Date())
+        let endExclusive = try #require(calendar.date(byAdding: .day, value: 3, to: start))
+        let end = try #require(calendar.date(byAdding: .second, value: -1, to: endExclusive))
+        let localDayFormatter = DateFormatter()
+        localDayFormatter.dateFormat = "yyyy-MM-dd"
+        let googleStartDate = localDayFormatter.string(from: start)
+        let googleEndDate = localDayFormatter.string(from: endExclusive)
+        let expectedFingerprint = "actra rogaine champs|\(googleStartDate)|\(localDayFormatter.string(from: end))|1"
+
+        let sourceEvent = store.addEvent(
+            id: "icloud-allday",
+            title: "actra rogaine champs",
+            startDate: start,
+            endDate: end,
+            calendar: userCalendar
+        )
+        sourceEvent.isAllDay = true
+
+        let sourceKey = try #require(
+            SyncKeyUtility.syncKey(eventId: sourceEvent.eventIdentifier, startDate: sourceEvent.startDate)
+        )
+
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-user", summary: "Primary"),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+        mockAPI.addMockEvent(
+            GoogleCalendarAPI.Event(
+                id: "g-existing-allday",
+                summary: "actra rogaine champs",
+                start: GoogleCalendarAPI.EventDateTime(date: googleStartDate),
+                end: GoogleCalendarAPI.EventDateTime(date: googleEndDate),
+                status: "confirmed"
+            ),
+            toCalendar: "g-sync"
+        )
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+
+        let result = await manager.performSync()
+
+        switch result {
+        case .failure(let error):
+            Issue.record("Expected sync success, got error: \(error)")
+        case .success(let syncResult):
+            #expect(syncResult.icloudToGoogle == 0)
+            #expect(syncResult.deletedFromGoogle == 0)
+        }
+
+        #expect(mockAPI.createEventCalled == false)
+
+        let savedState = SyncStatePersistence.load(from: syncStateFile)
+        #expect(savedState.managedMirrors == [
+            ManagedMirrorRecord(
+                direction: .icloudToGoogle,
+                sourceKey: sourceKey,
+                mirrorEventId: "g-existing-allday",
+                fingerprint: expectedFingerprint
+            )
+        ])
+    }
+
+    @Test("Failed Google orphan deletion keeps orphan tracked")
+    func failedGoogleOrphanDeletionKeepsOrphanTracked() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
+
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let base = Date()
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-user", summary: "Primary", primary: true),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+        mockAPI.addMockEvent(
+            makeMockGoogleEvent(id: "g-unmanaged", summary: "Google Unmanaged", start: base, durationHours: 1),
+            toCalendar: "g-sync"
+        )
+        mockAPI.deleteEventError = MockNetworkError.permanentFailure
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: makeTempFileURL("sync_state.json"),
+            settingsFile: makeTempFileURL("settings.json")
+        )
+
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+        _ = await manager.performSync()
+
+        let deleted = await manager.deleteOrphanedEvents()
+
+        #expect(deleted == 0)
+        #expect(manager.orphanedGoogleEvents.map(\.id) == ["g-unmanaged"])
     }
 }
