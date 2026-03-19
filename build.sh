@@ -1,7 +1,35 @@
 #!/bin/bash
 set -e
 
-if [[ "$1" == "--uninstall" ]]; then
+# Default settings
+CONFIG="release"
+INSTALL=false
+UNINSTALL=false
+
+# Simple argument parser
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --debug|-d)
+            CONFIG="debug"
+            shift
+            ;;
+        --install)
+            INSTALL=true
+            shift
+            ;;
+        --uninstall)
+            UNINSTALL=true
+            shift
+            ;;
+        *)
+            echo "Unknown argument: $1"
+            echo "Usage: $0 [--debug|-d] [--install] [--uninstall]"
+            exit 1
+            ;;
+    esac
+done
+
+if [ "$UNINSTALL" = "true" ]; then
     echo "Uninstalling CalendarSync..."
 
     PLIST="$HOME/Library/LaunchAgents/com.calendarsync.app.plist"
@@ -12,7 +40,7 @@ if [[ "$1" == "--uninstall" ]]; then
     fi
 
     pkill -f "CalendarSync" 2>/dev/null && echo "- Stopped running app" || true
-    rm -rf ~/Applications/CalendarSync.app 2>/dev/null && echo "- Removed from ~/Applications" || true
+    rm -rf /Applications/CalendarSync.app 2>/dev/null && echo "- Removed from /Applications" || true
 
     echo ""
     echo "CalendarSync uninstalled."
@@ -21,16 +49,16 @@ if [[ "$1" == "--uninstall" ]]; then
     exit 0
 fi
 
-echo "Building CalendarSync..."
-swift build -c release
+echo "Building CalendarSync ($CONFIG)..."
+swift build -c "$CONFIG"
 
-echo "Creating app bundle..."
+echo "Creating app bundle ($CONFIG)..."
 rm -rf dist
 mkdir -p dist/CalendarSync.app/Contents/MacOS
 APP_DIR="dist/CalendarSync.app/Contents"
 
-# Copy executable
-cp .build/release/CalendarSync "$APP_DIR/MacOS/"
+# Copy executable from the correct build configuration folder
+cp ".build/$CONFIG/CalendarSync" "$APP_DIR/MacOS/"
 
 # Create Info.plist
 cat > "$APP_DIR/Info.plist" << 'EOF'
@@ -64,11 +92,15 @@ EOF
 
 echo "Built: dist/CalendarSync.app"
 
-if [[ "$1" == "--install" ]]; then
-    echo "Installing to ~/Applications..."
-    mkdir -p ~/Applications
-    rm -rf ~/Applications/CalendarSync.app
-    cp -R dist/CalendarSync.app ~/Applications/
+echo "Ad hoc signing app bundle..."
+codesign --force --deep --sign - dist/CalendarSync.app
+
+if [ "$INSTALL" = "true" ]; then
+    echo "Installing to /Applications..."
+    rm -rf /Applications/CalendarSync.app
+    cp -R dist/CalendarSync.app /Applications/
+    echo "Ad hoc signing installed app bundle..."
+    codesign --force --deep --sign - /Applications/CalendarSync.app
 
     # Copy credentials if present
     if [ -f "credentials/google_credentials.json" ]; then
@@ -79,8 +111,9 @@ if [[ "$1" == "--install" ]]; then
         echo "Warning: credentials/google_credentials.json not found"
     fi
 
-    echo "Installed to ~/Applications/CalendarSync.app"
+    echo "Installed to /Applications/CalendarSync.app"
 else
-    echo "Run with --install to copy to ~/Applications"
+    echo "Run with --install to copy to /Applications"
     echo "Run with --uninstall to remove"
+    echo "Run with --debug or -d for a debug build with extra logging"
 fi
