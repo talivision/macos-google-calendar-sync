@@ -25,7 +25,23 @@ public enum KeychainManager {
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked
         ]
 
-        let status = SecItemAdd(query as CFDictionary, nil)
+        var status = SecItemAdd(query as CFDictionary, nil)
+
+        // If the item already exists (delete may have failed due to ACL from a previous binary),
+        // fall back to updating the existing item.
+        if status == errSecDuplicateItem {
+            let searchQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account
+            ]
+            status = SecItemUpdate(searchQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        }
+
+        if status != errSecSuccess {
+            logWarning("Keychain save failed for account '\(account)': OSStatus \(status)")
+        }
+
         return status == errSecSuccess
     }
 

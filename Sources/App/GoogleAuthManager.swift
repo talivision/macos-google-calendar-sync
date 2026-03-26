@@ -202,7 +202,8 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
     }
 
     func ensureValidToken() async -> Bool {
-        if let expiry = tokenExpiry, Date() < expiry, accessToken != nil {
+        // Refresh proactively if within 5 minutes of expiry, not just when past expiry
+        if let expiry = tokenExpiry, Date().addingTimeInterval(300) < expiry, accessToken != nil {
             return true
         }
         return await refreshAccessToken()
