@@ -69,21 +69,30 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
         return clientId.isEmpty || clientSecret.isEmpty
     }
 
-    func authenticate() async -> Bool {
+    func authenticate() async -> AuthenticationOutcome {
         if needsCredentials {
             await MainActor.run {
                 showCredentialsDialog()
             }
-            return false
+            return .failed
         }
 
         // Check if we can refresh existing token
-        if let _ = refreshToken, await refreshAccessToken() {
-            return true
+        if refreshToken != nil {
+            switch await refreshAccessToken() {
+            case .refreshed:
+                return .success
+            case .transientFailure:
+                // Google is unreachable; a browser OAuth flow would fail too.
+                // Keep the stored tokens and let the caller retry later.
+                return .transientFailure
+            case .revoked:
+                break  // Fall through to a fresh OAuth flow
+            }
         }
 
         // Start OAuth flow
-        return await performOAuthFlow()
+        return await performOAuthFlow() ? .success : .failed
     }
 
     private func performOAuthFlow() async -> Bool {
@@ -167,8 +176,18 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
         }
     }
 
-    private func refreshAccessToken() async -> Bool {
-        guard let refreshToken = refreshToken else { return false }
+    private enum RefreshOutcome {
+        case refreshed
+        /// Refresh could not complete (network failure, server error). The
+        /// stored refresh token is still assumed good.
+        case transientFailure
+        /// Google explicitly rejected the refresh token (invalid_grant), or
+        /// there is no refresh token to use.
+        case revoked
+    }
+
+    private func refreshAccessToken() async -> RefreshOutcome {
+        guard let refreshToken = refreshToken else { return .revoked }
 
         var request = URLRequest(url: URL(string: "https://oauth2.googleapis.com/token")!)
         request.httpMethod = "POST"
@@ -194,19 +213,36 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
             tokenExpiry = Date().addingTimeInterval(TimeInterval(response.expires_in - 60))
 
             saveTokens()
-            return true
+            return .refreshed
         } catch {
             logError("Token refresh failed: \(error)")
-            return false
+            if isRevokedRefreshTokenError(error) {
+                logWarning("Stored Google refresh token is no longer valid; clearing saved auth")
+                resetAuthentication()
+                return .revoked
+            }
+            return .transientFailure
         }
     }
 
-    func ensureValidToken() async -> Bool {
+    func ensureValidToken() async -> TokenValidationResult {
         // Refresh proactively if within 5 minutes of expiry, not just when past expiry
         if let expiry = tokenExpiry, Date().addingTimeInterval(300) < expiry, accessToken != nil {
-            return true
+            return .valid
         }
-        return await refreshAccessToken()
+        switch await refreshAccessToken() {
+        case .refreshed:
+            return .valid
+        case .revoked:
+            return .authRevoked
+        case .transientFailure:
+            // The proactive refresh failed (likely offline), but the current
+            // token may still be usable — don't fail the request over it.
+            if let expiry = tokenExpiry, Date() < expiry, accessToken != nil {
+                return .valid
+            }
+            return .transientFailure
+        }
     }
 
     private func loadTokens() {
@@ -245,6 +281,29 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
                 logError("Failed to save tokens to Keychain")
             }
         }
+    }
+
+    func invalidateAccessToken() {
+        tokenExpiry = nil
+    }
+
+    func resetAuthentication() {
+        accessToken = nil
+        refreshToken = nil
+        tokenExpiry = nil
+        pendingOAuthState = nil
+
+        if !KeychainManager.delete(account: keychainAccount) {
+            logWarning("Failed to delete Google OAuth tokens from Keychain")
+        }
+        try? FileManager.default.removeItem(at: tokenFile)
+    }
+
+    private func isRevokedRefreshTokenError(_ error: Error) -> Bool {
+        guard let httpError = error as? HTTPError, httpError.statusCode == 400 else {
+            return false
+        }
+        return httpError.message.contains("invalid_grant")
     }
 
     private func showCredentialsDialog() {

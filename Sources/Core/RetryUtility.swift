@@ -72,7 +72,8 @@ public enum RetryUtility {
         // Check for URLError network issues that are worth retrying
         if let urlError = error as? URLError {
             switch urlError.code {
-            case .timedOut, .networkConnectionLost, .notConnectedToInternet:
+            case .timedOut, .networkConnectionLost, .notConnectedToInternet,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
                 return true
             default:
                 return false

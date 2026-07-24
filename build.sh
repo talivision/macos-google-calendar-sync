@@ -97,6 +97,22 @@ codesign --force --deep --sign - dist/CalendarSync.app
 
 if [ "$INSTALL" = "true" ]; then
     echo "Installing to /Applications..."
+
+    # Stop any running copy so we can safely replace the bundle
+    if pkill -f "/Applications/CalendarSync.app/Contents/MacOS/CalendarSync" 2>/dev/null; then
+        echo "- Stopped running app"
+        # Give launchd a moment to release the binary
+        sleep 1
+    fi
+
+    # Remove legacy LaunchAgent (the app now uses SMAppService for launch-at-login)
+    LEGACY_PLIST="$HOME/Library/LaunchAgents/com.calendarsync.app.plist"
+    if [ -f "$LEGACY_PLIST" ]; then
+        launchctl unload "$LEGACY_PLIST" 2>/dev/null || true
+        rm "$LEGACY_PLIST"
+        echo "- Removed legacy LaunchAgent (superseded by SMAppService)"
+    fi
+
     rm -rf /Applications/CalendarSync.app
     cp -R dist/CalendarSync.app /Applications/
     echo "Ad hoc signing installed app bundle..."
@@ -112,6 +128,10 @@ if [ "$INSTALL" = "true" ]; then
     fi
 
     echo "Installed to /Applications/CalendarSync.app"
+
+    # Relaunch
+    open /Applications/CalendarSync.app
+    echo "Launched CalendarSync"
 else
     echo "Run with --install to copy to /Applications"
     echo "Run with --uninstall to remove"

@@ -78,10 +78,27 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
 
     // MARK: - API Methods
 
-    func listCalendars() async throws -> [Calendar] {
-        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
+    /// Returns a usable access token, refreshing if needed.
+    /// - Throws: `APIError.tokenRefreshFailed` when the token couldn't be
+    ///   refreshed for a transient reason (e.g. offline) — credentials are
+    ///   still intact. `APIError.notAuthenticated` only when the stored grant
+    ///   is revoked or missing, i.e. the user must reconnect.
+    private func validAccessToken() async throws -> String {
+        switch await authManager.ensureValidToken() {
+        case .valid:
+            guard let token = authManager.accessToken else {
+                throw APIError.notAuthenticated
+            }
+            return token
+        case .transientFailure:
+            throw APIError.tokenRefreshFailed
+        case .authRevoked:
             throw APIError.notAuthenticated
         }
+    }
+
+    func listCalendars() async throws -> [Calendar] {
+        let token = try await validAccessToken()
 
         var request = URLRequest(url: URL(string: "\(baseUrl)/users/me/calendarList")!)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -103,9 +120,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
     }
 
     func listEvents(calendarId: String, from: Date, to: Date) async throws -> [Event] {
-        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
-            throw APIError.notAuthenticated
-        }
+        let token = try await validAccessToken()
 
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
@@ -142,9 +157,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
 
     /// Create a new calendar in Google Calendar
     func createCalendar(summary: String) async throws -> Calendar {
-        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
-            throw APIError.notAuthenticated
-        }
+        let token = try await validAccessToken()
 
         let url = URL(string: "\(baseUrl)/calendars")!
         var request = URLRequest(url: url)
@@ -163,9 +176,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
     }
 
     func createEvent(calendarId: String, event: Event) async throws -> Event {
-        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
-            throw APIError.notAuthenticated
-        }
+        let token = try await validAccessToken()
 
         let url = URL(string: "\(baseUrl)/calendars/\(calendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events")!
         var request = URLRequest(url: url)
@@ -185,9 +196,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
 
     /// Move an event from one calendar to another
     func moveEvent(fromCalendarId: String, eventId: String, toCalendarId: String) async throws -> Event {
-        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
-            throw APIError.notAuthenticated
-        }
+        let token = try await validAccessToken()
 
         var components = URLComponents(string: "\(baseUrl)/calendars/\(fromCalendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events/\(eventId)/move")!
         components.queryItems = [
@@ -208,9 +217,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
     /// Delete an event from Google Calendar.
     /// Used only for events that originated from iCloud and were synced to Google.
     func deleteEvent(calendarId: String, eventId: String) async throws {
-        guard await authManager.ensureValidToken(), let token = authManager.accessToken else {
-            throw APIError.notAuthenticated
-        }
+        let token = try await validAccessToken()
 
         let url = URL(string: "\(baseUrl)/calendars/\(calendarId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)/events/\(eventId)")!
         var request = URLRequest(url: url)
@@ -240,6 +247,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
 
     enum APIError: LocalizedError {
         case notAuthenticated
+        case tokenRefreshFailed
         case noPrimaryCalendar
         case invalidResponse
         case httpError(statusCode: Int, message: String)
@@ -248,6 +256,8 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
             switch self {
             case .notAuthenticated:
                 return "Not authenticated with Google"
+            case .tokenRefreshFailed:
+                return "Could not refresh Google access token — check your network connection"
             case .noPrimaryCalendar:
                 return "No primary calendar found"
             case .invalidResponse:

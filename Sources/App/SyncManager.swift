@@ -52,6 +52,7 @@ class SyncManager {
     private(set) var selectedGoogleCalendarIds: [String] = []
     private(set) var syncAllGoogleCalendars: Bool = true
     private(set) var googleCalendars: [GoogleCalendarAPI.Calendar] = []
+    private(set) var googleAuthNeedsReconnect: Bool = false
 
     // Dedicated sync destination calendars
     private var icloudSyncCalendar: (any CalendarProtocol)?  // "Google Sync" in iCloud
@@ -115,7 +116,7 @@ class SyncManager {
     // MARK: - Configuration State
 
     var hasGoogleAuth: Bool {
-        googleAuth.isAuthenticated
+        googleAuth.isAuthenticated && !googleAuthNeedsReconnect
     }
 
     var isConfigured: Bool {
@@ -200,9 +201,25 @@ class SyncManager {
 
     // MARK: - Google Authentication
 
-    func authenticateGoogle() async -> Bool {
-        let success = await googleAuth.authenticate()
-        if success {
+    enum GoogleAuthenticationResult: Equatable {
+        case success
+        /// Google couldn't be reached (e.g. offline). Stored credentials are
+        /// intact — retry when the network is back.
+        case networkUnavailable
+        /// The stored grant was rejected; the user must redo the OAuth flow.
+        case needsReconnect
+        /// The OAuth flow didn't complete (cancelled or credentials missing).
+        case failed
+    }
+
+    func authenticateGoogle() async -> GoogleAuthenticationResult {
+        googleAuthNeedsReconnect = false
+        switch await googleAuth.authenticate() {
+        case .transientFailure:
+            return .networkUnavailable
+        case .failed:
+            return .failed
+        case .success:
             do {
                 googleCalendars = try await googleAPI.listCalendars()
                 allGoogleCalendarIds = selectableGoogleCalendars.map(\.id)
@@ -217,12 +234,21 @@ class SyncManager {
                 googleSyncCalendarId = try await findOrCreateGoogleSyncCalendar()
 
                 saveSettings()
-                return true
+                return .success
             } catch {
                 logError("Failed to get Google calendars: \(error)")
+                // A 401 here means a freshly refreshed token was rejected —
+                // unlike mid-sync 401s, that is a genuine grant problem.
+                if isGoogleAuthError(error) || (error as? HTTPError)?.statusCode == 401 {
+                    markGoogleAuthNeedsReconnect()
+                    return .needsReconnect
+                }
+                if isTransientNetworkError(error) {
+                    return .networkUnavailable
+                }
+                return .failed
             }
         }
-        return false
     }
 
     func refreshGoogleCalendars() async -> Bool {
@@ -230,11 +256,19 @@ class SyncManager {
         do {
             googleCalendars = try await googleAPI.listCalendars()
             allGoogleCalendarIds = selectableGoogleCalendars.map(\.id)
+            googleAuthNeedsReconnect = false
             return true
         } catch {
             logError("Failed to refresh Google calendars: \(error)")
+            handleGoogleAPIError(error)
             return false
         }
+    }
+
+    /// Explicitly discard stored Google credentials (user-initiated).
+    func resetGoogleAuthentication() {
+        googleAuth.resetAuthentication()
+        markGoogleAuthNeedsReconnect()
     }
 
     /// Find or create the "Google Sync" calendar in iCloud for receiving Google events
@@ -589,7 +623,56 @@ class SyncManager {
             return .success(result)
         } catch {
             logError("[Sync] Error: \(error)")
+            handleGoogleAPIError(error)
             return .failure(error)
+        }
+    }
+
+    /// Flags that the user must re-run the OAuth flow. Deliberately does NOT
+    /// touch stored tokens or the calendar configuration: GoogleAuthManager
+    /// clears tokens itself when Google reports invalid_grant, and the
+    /// selected/known calendar lists must survive a reconnect (they are
+    /// persisted in settings, and clearing them here would be saved to disk by
+    /// any later saveSettings, turning an auth problem into a bogus
+    /// "not configured" state after restart).
+    private func markGoogleAuthNeedsReconnect() {
+        googleAuthNeedsReconnect = true
+    }
+
+    private func isTransientNetworkError(_ error: Error) -> Bool {
+        if let apiError = error as? GoogleCalendarAPI.APIError, case .tokenRefreshFailed = apiError {
+            return true
+        }
+        return error is URLError
+    }
+
+    private func isGoogleAuthError(_ error: Error) -> Bool {
+        // .tokenRefreshFailed is transient (e.g. offline) and intentionally
+        // not matched here. A bare 401 is also not matched: it only proves the
+        // access token is stale, and handleGoogleAPIError deals with it by
+        // forcing a refresh on the next attempt. If the refresh token is truly
+        // revoked, that refresh fails with invalid_grant and surfaces here as
+        // .notAuthenticated.
+        if let apiError = error as? GoogleCalendarAPI.APIError, case .notAuthenticated = apiError {
+            return true
+        }
+
+        if let httpError = error as? HTTPError,
+           httpError.statusCode == 400, httpError.message.contains("invalid_grant") {
+            return true
+        }
+
+        return false
+    }
+
+    /// Classify a Google API failure: revoked auth flips the reconnect flag;
+    /// a bare 401 just discards the cached access token so the next attempt
+    /// refreshes it.
+    private func handleGoogleAPIError(_ error: Error) {
+        if isGoogleAuthError(error) {
+            markGoogleAuthNeedsReconnect()
+        } else if let httpError = error as? HTTPError, httpError.statusCode == 401 {
+            googleAuth.invalidateAccessToken()
         }
     }
 

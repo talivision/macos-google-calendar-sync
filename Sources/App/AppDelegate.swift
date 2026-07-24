@@ -2,9 +2,13 @@ import AppKit
 import EventKit
 import ObjectiveC
 import ServiceManagement
+import UserNotifications
 import CalendarSyncCore
 
-class AppDelegate: NSObject, NSApplicationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private static let reconnectNotificationId = "google-reconnect"
+    private var pendingReconnectNotification: Bool = false
+
     private var statusItem: NSStatusItem!
     private var syncManager: SyncManager!
     private var syncTimer: Timer?
@@ -30,6 +34,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Hide dock icon (menu bar only)
         NSApp.setActivationPolicy(.accessory)
+
+        // Notification banner for background auth desyncs
+        let notificationCenter = UNUserNotificationCenter.current()
+        notificationCenter.delegate = self
+        notificationCenter.requestAuthorization(options: [.alert, .sound]) { _, error in
+            if let error = error {
+                DispatchQueue.main.async {
+                    logDebug("Notification authorization error: \(error)")
+                }
+            }
+        }
 
         // Create status bar item
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -173,21 +188,101 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateStatus() {
-        googleConnectMenuItem.title = syncManager.hasGoogleAuth
-            ? "Google Connected ✓"
-            : "Connect Google Calendar..."
+        if syncManager.googleAuthNeedsReconnect {
+            googleConnectMenuItem.title = "Reconnect Google Calendar..."
+        } else {
+            googleConnectMenuItem.title = syncManager.hasGoogleAuth
+                ? "Google Connected ✓"
+                : "Connect Google Calendar..."
+        }
 
         if syncManager.isConfigured {
             statusMenuItem.title = "Status: Ready"
             if let button = statusItem.button {
                 button.image = NSImage(systemSymbolName: "calendar.badge.checkmark", accessibilityDescription: "Calendar Sync - Ready")
             }
+        } else if syncManager.googleAuthNeedsReconnect {
+            statusMenuItem.title = "Status: Reconnect Google"
+            if let button = statusItem.button {
+                button.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Calendar Sync - Google Reconnect Required")
+            }
         } else {
             var missing: [String] = []
             if !syncManager.hasGoogleAuth { missing.append("Google") }
             if !syncManager.icloudCalendarsConfigured { missing.append("iCloud calendar") }
             statusMenuItem.title = "Status: Need \(missing.joined(separator: " & "))"
+            if let button = statusItem.button {
+                button.image = NSImage(systemSymbolName: "calendar.badge.exclamationmark", accessibilityDescription: "Calendar Sync - Setup Needed")
+            }
         }
+
+        syncReconnectNotificationWithState()
+    }
+
+    /// Posts a Notification Center banner on the *transition* into the
+    /// reconnect-required state, and removes it once the state clears. The
+    /// fixed identifier means a re-post during the same state would replace in
+    /// place, but the flag guards against re-posting at all on every sync.
+    private func syncReconnectNotificationWithState() {
+        if syncManager.googleAuthNeedsReconnect {
+            if !pendingReconnectNotification {
+                postReconnectNotification()
+                pendingReconnectNotification = true
+            }
+        } else if pendingReconnectNotification {
+            removeReconnectNotification()
+            pendingReconnectNotification = false
+        }
+    }
+
+    private func postReconnectNotification() {
+        let content = UNMutableNotificationContent()
+        content.title = "Reconnect Google Calendar"
+        content.body = "Calendar Sync can't reach Google. Click to reconnect."
+        content.sound = .default
+        let request = UNNotificationRequest(
+            identifier: Self.reconnectNotificationId,
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error = error {
+                DispatchQueue.main.async {
+                    logDebug("Failed to post reconnect notification: \(error)")
+                }
+            }
+        }
+    }
+
+    private func removeReconnectNotification() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.reconnectNotificationId])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.reconnectNotificationId])
+    }
+
+    // MARK: - UNUserNotificationCenterDelegate
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        // Show the banner even if the app happens to be active.
+        completionHandler([.banner, .sound])
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        if response.notification.request.identifier == Self.reconnectNotificationId {
+            DispatchQueue.main.async { [weak self] in
+                NSApp.activate(ignoringOtherApps: true)
+                self?.connectGoogle()
+            }
+        }
+        completionHandler()
     }
 
     private func updateLastSync() {
@@ -216,27 +311,53 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func connectGoogle() {
         Task {
-            let success = await syncManager.authenticateGoogle()
+            let result = await syncManager.authenticateGoogle()
             await MainActor.run {
-                if success {
+                let shouldResumeAutoSync = result == .success && syncManager.autoSyncEnabled && syncManager.isConfigured
+                switch result {
+                case .success:
                     showAlert(title: "Google Connected", message: "Successfully connected to Google Calendar.\n\nYou can now select which Google calendars to sync.")
+                case .needsReconnect:
+                    showAlert(title: "Google Reconnect Required", message: googleReconnectMessage)
+                case .networkUnavailable:
+                    showAlert(title: "Google Unreachable", message: "Calendar Sync couldn't reach Google. Check your network connection and try again.\n\nYour saved sign-in is still intact — no need to re-authorize.")
+                case .failed:
+                    // The credentials dialog or browser OAuth flow already
+                    // surfaced whatever went wrong.
+                    break
                 }
                 updateStatus()
+                if shouldResumeAutoSync {
+                    startAutoSync()
+                }
             }
         }
     }
 
     @objc private func selectGoogleCalendars() {
         guard syncManager.hasGoogleAuth else {
-            showAlert(title: "Not Connected", message: "Please connect to Google Calendar first.")
+            MainActor.assumeIsolated {
+                if syncManager.googleAuthNeedsReconnect {
+                    showGoogleReconnectPrompt()
+                } else {
+                    showGoogleConnectPrompt(message: "Connect your Google account to choose which calendars to sync.")
+                }
+            }
             return
         }
 
         // Refresh calendar list
         Task {
-            _ = await syncManager.refreshGoogleCalendars()
+            let refreshed = await syncManager.refreshGoogleCalendars()
             await MainActor.run {
-                showGoogleCalendarPicker()
+                if refreshed {
+                    showGoogleCalendarPicker()
+                } else if syncManager.googleAuthNeedsReconnect {
+                    showGoogleReconnectPrompt()
+                } else {
+                    showAlert(title: "Could Not Load Google Calendars", message: "Calendar Sync could not refresh your Google calendar list. Check the logs for details.")
+                }
+                updateStatus()
             }
         }
     }
@@ -425,7 +546,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard syncManager.isConfigured else {
-            showAlert(title: "Not Configured", message: "Please connect Google Calendar and select an iCloud calendar first.")
+            MainActor.assumeIsolated {
+                if syncManager.googleAuthNeedsReconnect {
+                    showGoogleReconnectPrompt()
+                } else if !syncManager.hasGoogleAuth {
+                    showGoogleConnectPrompt(message: "Connect your Google account before syncing.")
+                } else if !syncManager.icloudCalendarsConfigured {
+                    showAlert(title: "Not Configured", message: "Select which iCloud calendars to sync first.")
+                } else {
+                    showAlert(title: "Not Configured", message: "Your Google calendar list hasn't loaded yet. Open \"Select Google Calendars\" to load it.")
+                }
+            }
             return
         }
         runSync(triggeredByAutoSync: false)
@@ -455,7 +586,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleNextAutoSync() {
-        guard syncManager.autoSyncEnabled, !isSyncing else { return }
+        guard syncManager.autoSyncEnabled, !isSyncing, !syncManager.googleAuthNeedsReconnect else { return }
         syncTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(syncManager.syncInterval), repeats: false) { [weak self] _ in
             self?.syncTimer = nil
             self?.runSync(triggeredByAutoSync: true)
@@ -491,9 +622,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 case .success:
                     clearErrorState()
                 case .failure(let error):
-                    showAlert(title: "Sync Failed", message: error.localizedDescription)
+                    if syncManager.googleAuthNeedsReconnect {
+                        showGoogleReconnectPrompt()
+                    } else {
+                        showAlert(title: "Sync Failed", message: error.localizedDescription)
+                    }
                 }
-                if syncManager.autoSyncEnabled {
+                updateStatus()
+                if syncManager.autoSyncEnabled && !syncManager.googleAuthNeedsReconnect {
                     scheduleNextAutoSync()
                 }
             }
@@ -694,6 +830,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
+    private var googleReconnectMessage: String {
+        """
+        Google rejected the saved authorization for Calendar Sync.
+
+        This commonly happens with OAuth apps in Google testing/dev mode, where refresh tokens can expire or be revoked. Reconnect Google Calendar to create a fresh token.
+        """
+    }
+
+    @MainActor
+    private func showGoogleConnectPrompt(message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Connect Google Calendar"
+        alert.informativeText = message
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Later")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            connectGoogle()
+        }
+    }
+
+    @MainActor
+    private func showGoogleReconnectPrompt() {
+        let alert = NSAlert()
+        alert.messageText = "Reconnect Google Calendar"
+        alert.informativeText = googleReconnectMessage
+        alert.addButton(withTitle: "Reconnect")
+        alert.addButton(withTitle: "Later")
+        alert.alertStyle = .warning
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            connectGoogle()
+        }
+    }
+
     // MARK: - Error State & Logging
 
     private func showErrorState(message: String) {
@@ -701,7 +872,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Update icon to show error
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "calendar.badge.exclamationmark", accessibilityDescription: "Calendar Sync - Error")
+            button.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Calendar Sync - Error")
         }
 
         // Show error in menu

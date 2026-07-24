@@ -68,6 +68,150 @@ struct SyncManagerTests {
         #expect(manager.getActiveGoogleCalendarIds() == ["g-primary"])
     }
 
+    @Test("401 while refreshing calendars invalidates access token but does not mark reconnect")
+    func status401WhileRefreshingCalendarsInvalidatesAccessTokenButDoesNotMarkReconnect() async {
+        let store = MockCalendarStore()
+        let mockAuth = MockGoogleAuthManager()
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.listCalendarsError = HTTPError(statusCode: 401, message: "Invalid Credentials")
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: mockAuth,
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        let refreshed = await manager.refreshGoogleCalendars()
+
+        #expect(!refreshed)
+        // A 401 only proves the access token is stale — the next attempt
+        // should refresh it rather than demanding a full reconnect.
+        #expect(!manager.googleAuthNeedsReconnect)
+        #expect(manager.hasGoogleAuth)
+        #expect(mockAuth.invalidateAccessTokenCalled)
+        #expect(!mockAuth.resetAuthenticationCalled)
+    }
+
+    @Test("Revoked auth while refreshing calendars marks reconnect and keeps calendar config")
+    func revokedAuthWhileRefreshingCalendarsMarksReconnectAndKeepsCalendarConfig() async {
+        let store = MockCalendarStore()
+        let mockAuth = MockGoogleAuthManager()
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.mockCalendars = [makeMockCalendar(id: "g-primary", summary: "Primary", primary: true)]
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: mockAuth,
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        // Populate the calendar config, then hit a revoked-auth error.
+        #expect(await manager.refreshGoogleCalendars())
+        mockAPI.listCalendarsError = GoogleCalendarAPI.APIError.notAuthenticated
+
+        let refreshed = await manager.refreshGoogleCalendars()
+
+        #expect(!refreshed)
+        #expect(manager.googleAuthNeedsReconnect)
+        #expect(!manager.hasGoogleAuth)
+        // The calendar selection must survive the reconnect so the user
+        // doesn't have to re-pick calendars after re-authenticating.
+        #expect(manager.googleCalendarsConfigured)
+        #expect(!manager.getActiveGoogleCalendarIds().isEmpty)
+        #expect(!mockAuth.resetAuthenticationCalled)
+    }
+
+    @Test("Transient token refresh failure does not mark reconnect or clear tokens")
+    func transientTokenRefreshFailureDoesNotMarkReconnectOrClearTokens() async {
+        let store = MockCalendarStore()
+        let mockAuth = MockGoogleAuthManager()
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.listCalendarsError = GoogleCalendarAPI.APIError.tokenRefreshFailed
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: mockAuth,
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        let refreshed = await manager.refreshGoogleCalendars()
+
+        #expect(!refreshed)
+        #expect(!manager.googleAuthNeedsReconnect)
+        #expect(manager.hasGoogleAuth)
+        #expect(!mockAuth.resetAuthenticationCalled)
+    }
+
+    @Test("Connecting while offline reports network unavailable and keeps tokens")
+    func connectingWhileOfflineReportsNetworkUnavailableAndKeepsTokens() async {
+        let store = MockCalendarStore()
+        let mockAuth = MockGoogleAuthManager()
+        mockAuth.mockAuthenticateResult = .transientFailure
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: mockAuth,
+            googleAPI: MockGoogleCalendarAPI(),
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        let result = await manager.authenticateGoogle()
+
+        #expect(result == .networkUnavailable)
+        #expect(!manager.googleAuthNeedsReconnect)
+        #expect(!mockAuth.resetAuthenticationCalled)
+    }
+
+    @Test("Network errors during sync do not mark reconnect or clear tokens")
+    func networkErrorsDuringSyncDoNotMarkReconnectOrClearTokens() async {
+        let store = MockCalendarStore()
+        let mockAuth = MockGoogleAuthManager()
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.listCalendarsError = URLError(.notConnectedToInternet)
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: mockAuth,
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        let refreshed = await manager.refreshGoogleCalendars()
+
+        #expect(!refreshed)
+        #expect(!manager.googleAuthNeedsReconnect)
+        #expect(manager.hasGoogleAuth)
+        #expect(!mockAuth.resetAuthenticationCalled)
+    }
+
     @Test("New iCloud events are mirrored to Google sync calendar and tracked")
     func newICloudEventsAreMirroredToGoogleSyncCalendarAndTracked() async throws {
         let store = MockCalendarStore()
