@@ -51,3 +51,7 @@ A calendar icon will appear in your menu bar.
 ```bash
 ./build.sh --uninstall
 ```
+
+## License
+
+CalendarSync is released under the [GNU General Public License v3.0](LICENSE).
