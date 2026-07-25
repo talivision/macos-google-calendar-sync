@@ -38,6 +38,37 @@ class SyncManager {
     private static let syncWindowPastYears = -1
     private static let syncWindowFutureYears = 2
 
+    /// Extra padding applied when listing the app-managed SYNC calendars
+    /// (never the source calendars — the unpadded window stays the single
+    /// definition of which source events *should* have mirrors).
+    ///
+    /// Why this exists: all-day events are stored as bare dates, and each
+    /// side resolves a bare date to an instant in a DIFFERENT timezone when
+    /// filtering by the window — EventKit uses the Mac's local timezone,
+    /// while the Google API uses the sync calendar's own timezone (UTC for
+    /// calendars this app creates). Because the window edges move with
+    /// "now", there is a daily stretch of up to ~26h (worst-case spread
+    /// between UTC-12 and UTC+14, plus DST shifts) where an all-day source
+    /// occurrence is inside the window but its mirror is NOT returned by the
+    /// sync-calendar listing, or vice versa. Concretely observed failure
+    /// modes without padding, both driven by recurring all-day events whose
+    /// series straddles the future edge:
+    ///   - future edge: the mirror created for a newly-in-window occurrence
+    ///     wasn't returned by the next listing, so every sync concluded the
+    ///     mirror was gone and created another copy — duplicating the
+    ///     fortnightly all-day rent event once per 5-minute sync for the
+    ///     first ~10 hours of the day its next occurrence entered the
+    ///     window, with the copies surfacing later as orphans.
+    ///   - past edge (timezones on the other side of the calendar's zone):
+    ///     the mirror drops out of the listing while its source is still in
+    ///     the window, causing the same duplicate-creation, and the stale
+    ///     copies fall permanently outside every future listing.
+    /// Padding only the mirror listings closes the gap: existence checks,
+    /// stale-mirror cleanup, and orphan detection all see edge mirrors that
+    /// the unpadded window might hide. Two days comfortably exceeds the
+    /// worst-case disagreement.
+    private static let syncCalendarListingPaddingDays = 2
+
     private let calendarStore: any CalendarStoreProtocol
     private let googleAuth: GoogleAuthManagerProtocol
     private let googleAPI: GoogleCalendarAPIProtocol
@@ -339,6 +370,9 @@ class SyncManager {
         logDebug("[Sync] Loaded sync state: \(syncedEvents.managedMirrors.count) managed mirrors")
 
         var result = SyncResult()
+        // Records established this run. Declared outside the do-block so a
+        // mid-run failure can still persist them — see the catch below.
+        var nextManagedMirrors: [ManagedMirrorRecord] = []
 
         do {
             let allGoogleSourceEvents = try await loadGoogleSourceEvents(
@@ -358,36 +392,51 @@ class SyncManager {
             logInfo("[Sync] Total iCloud events to sync: \(allICloudEvents.count)")
             logICloudEventsByMonth(allICloudEvents)
 
-            var icloudSyncEvents = getICloudEvents(from: context.startDate, to: context.endDate, calendar: context.icloudDestination)
+            let mirrorWindow = paddedSyncCalendarListingWindow(for: context)
+            var icloudSyncEvents = getICloudEvents(from: mirrorWindow.start, to: mirrorWindow.end, calendar: context.icloudDestination)
             var googleSyncEvents = try await googleAPI.listEvents(
                 calendarId: context.googleDestinationId,
-                from: context.startDate,
-                to: context.endDate
+                from: mirrorWindow.start,
+                to: mirrorWindow.end
             )
 
             logDebug("[Sync] Using Google destination calendar: \(googleSyncCalendarName) (\(context.googleDestinationId))")
-            var nextManagedMirrors: [ManagedMirrorRecord] = []
+            // Edge case: keys here are not guaranteed unique, so never build
+            // these with Dictionary(uniqueKeysWithValues:) — it traps.
+            // EventKit expands a recurring event into occurrences that all
+            // share one eventIdentifier, so a recurring event the USER
+            // created inside the sync calendar would crash every sync.
+            // Google instance ids are unique (singleEvents=true), but a
+            // defensive merge is cheap insurance against a crash loop.
             var googleSyncEventsById: [String: GoogleCalendarAPI.Event] = Dictionary(
-                uniqueKeysWithValues: googleSyncEvents.compactMap { event in
+                googleSyncEvents.compactMap { event in
                     guard let id = event.id else { return nil }
                     return (id, event)
-                }
+                },
+                uniquingKeysWith: { first, _ in first }
             )
             var icloudSyncEventsById: [String: any CalendarEventProtocol] = Dictionary(
-                uniqueKeysWithValues: icloudSyncEvents.compactMap { event in
+                icloudSyncEvents.compactMap { event in
                     guard let id = event.eventIdentifier else { return nil }
                     return (id, event)
-                }
+                },
+                uniquingKeysWith: { first, _ in first }
             )
+            // Edge case: a state file written by an older build (or edited by
+            // hand) may hold duplicate source keys; last-one-wins beats
+            // crashing at launch. A loser's mirror event, if it still exists,
+            // is surfaced by the orphan scan rather than silently leaked.
             let existingICloudToGoogle = Dictionary(
-                uniqueKeysWithValues: syncedEvents.managedMirrors
+                syncedEvents.managedMirrors
                     .filter { $0.direction == .icloudToGoogle }
-                    .map { ($0.sourceKey, $0) }
+                    .map { ($0.sourceKey, $0) },
+                uniquingKeysWith: { _, last in last }
             )
             let existingGoogleToICloud = Dictionary(
-                uniqueKeysWithValues: syncedEvents.managedMirrors
+                syncedEvents.managedMirrors
                     .filter { $0.direction == .googleToICloud }
-                    .map { ($0.sourceKey, $0) }
+                    .map { ($0.sourceKey, $0) },
+                uniquingKeysWith: { _, last in last }
             )
             var desiredICloudToGoogleSourceKeys: Set<String> = []
             var desiredGoogleToICloudSourceKeys: Set<String> = []
@@ -581,8 +630,8 @@ class SyncManager {
 
             googleSyncEvents = try await googleAPI.listEvents(
                 calendarId: context.googleDestinationId,
-                from: context.startDate,
-                to: context.endDate
+                from: mirrorWindow.start,
+                to: mirrorWindow.end
             )
             let managedGoogleMirrorIds = Set(
                 syncedEvents.managedMirrors
@@ -599,8 +648,8 @@ class SyncManager {
             }
 
             icloudSyncEvents = getICloudEvents(
-                from: context.startDate,
-                to: context.endDate,
+                from: mirrorWindow.start,
+                to: mirrorWindow.end,
                 calendar: context.icloudDestination
             )
             let managedICloudMirrorIds = Set(
@@ -623,9 +672,48 @@ class SyncManager {
             return .success(result)
         } catch {
             logError("[Sync] Error: \(error)")
+            // Edge case: the run can die (network drop, expired token) AFTER
+            // mirrors were already created server-side. Bailing without
+            // recording them leaves those mirrors unowned — the next run
+            // can't match them to a record, creates duplicates, and the
+            // abandoned copies eventually surface as orphans. Fold whatever
+            // ownership this run established into the saved state before
+            // returning.
+            mergePartialMirrorProgress(nextManagedMirrors)
             handleGoogleAPIError(error)
             return .failure(error)
         }
+    }
+
+    /// Merges mirror records established by an aborted sync run into the
+    /// persisted state, without the pruning that only a completed run may do.
+    private func mergePartialMirrorProgress(_ partialRecords: [ManagedMirrorRecord]) {
+        guard !partialRecords.isEmpty else { return }
+
+        // A record from this run supersedes the old record for the same
+        // source occurrence (e.g. a mismatched mirror was deleted and
+        // recreated before the failure) and any old record pointing at a
+        // mirror this run re-claimed (adoption). All other old records are
+        // kept: they cover source events the aborted run never reached, and
+        // deciding they are stale is only safe after a full pass. Keying by
+        // (direction, sourceKey) also keeps that pair unique, which the
+        // reconciliation's record lookup relies on.
+        func mirrorKey(_ record: ManagedMirrorRecord) -> String {
+            "\(record.direction.rawValue)|\(record.mirrorEventId)"
+        }
+        func sourceKey(_ record: ManagedMirrorRecord) -> String {
+            "\(record.direction.rawValue)|\(record.sourceKey)"
+        }
+
+        let claimedMirrors = Set(partialRecords.map(mirrorKey))
+        var merged = syncedEvents.managedMirrors.filter { !claimedMirrors.contains(mirrorKey($0)) }
+        let supersededSources = Set(partialRecords.map(sourceKey))
+        merged.removeAll { supersededSources.contains(sourceKey($0)) }
+        merged.append(contentsOf: partialRecords)
+
+        syncedEvents.managedMirrors = merged
+        saveSyncState()
+        logInfo("[Sync] Saved partial sync state after failure (\(merged.count) managed mirrors)")
     }
 
     /// Flags that the user must re-run the OAuth flow. Deliberately does NOT
@@ -717,6 +805,17 @@ class SyncManager {
             startDate: startDate,
             endDate: endDate
         )
+    }
+
+    /// Window used when listing the app-managed SYNC calendars. Wider than
+    /// the sync window itself — see syncCalendarListingPaddingDays for why.
+    /// Note: EventKit predicates silently truncate spans over 4 years; the
+    /// 3-year window plus 4 days of padding stays well under that.
+    private func paddedSyncCalendarListingWindow(for context: SyncContext) -> (start: Date, end: Date) {
+        let pad = Self.syncCalendarListingPaddingDays
+        let start = Calendar.current.date(byAdding: .day, value: -pad, to: context.startDate) ?? context.startDate
+        let end = Calendar.current.date(byAdding: .day, value: pad, to: context.endDate) ?? context.endDate
+        return (start, end)
     }
 
     private func loadGoogleSourceEvents(

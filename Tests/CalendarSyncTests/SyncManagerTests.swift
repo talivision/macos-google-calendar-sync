@@ -282,6 +282,139 @@ struct SyncManagerTests {
         ])
     }
 
+    @Test("Sync calendar listings use a window padded beyond the source window")
+    func syncCalendarListingsUseAPaddedWindow() async {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
+
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-user", summary: "Primary"),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+
+        _ = await manager.performSync()
+
+        let sourceWindows = mockAPI.listEventsWindows.filter { $0.calendarId == "g-user" }
+        let mirrorWindows = mockAPI.listEventsWindows.filter { $0.calendarId == "g-sync" }
+        #expect(!sourceWindows.isEmpty)
+        #expect(!mirrorWindows.isEmpty)
+
+        // The sync-calendar (mirror) listings must extend at least a full day
+        // past the source window on each side. All-day events are bare dates
+        // that EventKit resolves in the local timezone but Google resolves in
+        // the sync calendar's timezone (up to ~26h apart), so near the moving
+        // window edges a mirror can be filtered out of an unpadded listing
+        // while its source event is still in the window. When that happened,
+        // every sync concluded the mirror was gone and created a duplicate —
+        // the recurring all-day "rent" events that kept surfacing as orphans.
+        let day: TimeInterval = 24 * 3600
+        for source in sourceWindows {
+            for mirror in mirrorWindows {
+                #expect(mirror.from <= source.from - day)
+                #expect(mirror.to >= source.to + day)
+            }
+        }
+    }
+
+    @Test("Mirror records created before a mid-run failure are persisted")
+    func mirrorRecordsCreatedBeforeMidRunFailureArePersisted() async throws {
+        let store = MockCalendarStore()
+        let icloudSource = MockCalendarSource(sourceIdentifier: "icloud-source", title: "iCloud", sourceType: .calDAV)
+        store.sources = [icloudSource]
+
+        let userCalendar = store.addCalendar(id: "icloud-user", title: "Personal", source: icloudSource)
+        _ = store.addCalendar(id: "icloud-sync", title: "Google Sync", source: icloudSource)
+
+        let base = Date()
+        let sourceEvent = store.addEvent(
+            id: "icloud-source-event",
+            title: "New Mirror",
+            startDate: base,
+            endDate: base.addingTimeInterval(3600),
+            calendar: userCalendar
+        )
+        let sourceEventKey = try #require(
+            SyncKeyUtility.syncKey(eventId: sourceEvent.eventIdentifier, startDate: sourceEvent.startDate)
+        )
+
+        let mockAPI = MockGoogleCalendarAPI()
+        mockAPI.mockCalendars = [
+            makeMockCalendar(id: "g-user", summary: "Primary"),
+            makeMockCalendar(id: "g-sync", summary: "iCloud Sync")
+        ]
+        mockAPI.mockCreatedEvent = makeMockGoogleEvent(
+            id: "g-created",
+            summary: "New Mirror",
+            start: base,
+            durationHours: 1
+        )
+        // Fail the third listEvents call: (1) source calendar, (2) sync
+        // calendar, (3) the post-reconciliation re-list used for orphan
+        // detection. By call 3 the mirror already exists server-side, which
+        // is exactly the state a network drop or expired token used to leave
+        // behind with no record of the mirror.
+        mockAPI.listEventsErrorOnCall = 3
+
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: store,
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: mockAPI,
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        _ = await manager.refreshGoogleCalendars()
+        manager.selectICloudCalendarsById([userCalendar.calendarIdentifier])
+        manager.selectGoogleCalendars(["g-user"])
+
+        let result = await manager.performSync()
+
+        guard case .failure = result else {
+            Issue.record("Expected the sync to fail on the injected listEvents error")
+            return
+        }
+        #expect(mockAPI.createdEvents.count == 1)
+
+        // The created mirror must be recorded even though the run failed.
+        // Without this, the next sync can't match the server-side event to
+        // any record, creates a duplicate, and the abandoned copy later
+        // shows up in the orphan list.
+        let savedState = SyncStatePersistence.load(from: syncStateFile)
+        #expect(savedState.managedMirrors.contains(
+            ManagedMirrorRecord(
+                direction: .icloudToGoogle,
+                sourceKey: sourceEventKey,
+                mirrorEventId: "g-created",
+                fingerprint: "New Mirror|\(Int(base.timeIntervalSince1970))|\(Int(base.addingTimeInterval(3600).timeIntervalSince1970))|0"
+            )
+        ))
+    }
+
     @Test("Changed iCloud source event deletes and recreates Google mirror")
     func changedICloudSourceEventDeletesAndRecreatesGoogleMirror() async throws {
         let store = MockCalendarStore()

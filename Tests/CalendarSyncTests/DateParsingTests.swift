@@ -72,7 +72,7 @@ struct DateParsingTests {
 
     // MARK: - Date-only Parsing Tests
 
-    @Test("Parse date-only string")
+    @Test("Parse date-only string as local midnight")
     func parseDateOnlyString() {
         let dateString = "2024-01-15"
         let result = DateUtilities.parseDate(dateString)
@@ -80,12 +80,17 @@ struct DateParsingTests {
         #expect(result != nil)
         guard let result else { return }
 
-        let calendar = Calendar(identifier: .gregorian)
-        let components = calendar.dateComponents(in: TimeZone(identifier: "UTC")!, from: result)
+        // Date-only strings are all-day events: the parsed instant must fall
+        // on that day in the LOCAL timezone (matching how EventKit represents
+        // all-day events). Parsing in UTC would land on the previous local
+        // day in any timezone west of UTC.
+        let components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: result)
 
         #expect(components.year == 2024)
         #expect(components.month == 1)
         #expect(components.day == 15)
+        #expect(components.hour == 0)
+        #expect(components.minute == 0)
     }
 
     @Test("Parse date-only invalid formats return nil")
@@ -118,14 +123,14 @@ struct DateParsingTests {
 
     @Test("Format date as date-only")
     func formatDateAsDateOnly() {
+        // Built in the local timezone to match formatDateOnly's contract:
+        // day-only values are local, consistent with parseDate.
         var components = DateComponents()
         components.year = 2024
         components.month = 12
         components.day = 25
-        components.timeZone = TimeZone(identifier: "UTC")
 
-        let calendar = Calendar(identifier: .gregorian)
-        let date = calendar.date(from: components)!
+        let date = Calendar.current.date(from: components)!
 
         let result = DateUtilities.formatDateOnly(date)
         #expect(result == "2024-12-25")

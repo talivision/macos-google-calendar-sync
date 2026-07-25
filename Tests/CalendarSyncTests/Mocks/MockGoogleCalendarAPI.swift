@@ -15,6 +15,10 @@ class MockGoogleCalendarAPI: GoogleCalendarAPIProtocol {
 
     var listCalendarsError: Error?
     var listEventsError: Error?
+    /// Throws listEventsError (or a temporaryFailure) only on the Nth
+    /// listEvents call (1-based). Lets tests fail a sync part-way through,
+    /// e.g. after mirrors were already created.
+    var listEventsErrorOnCall: Int?
     var createCalendarError: Error?
     var createEventError: Error?
     var moveEventError: Error?
@@ -34,6 +38,7 @@ class MockGoogleCalendarAPI: GoogleCalendarAPIProtocol {
     var deleteEventCalled = false
 
     var listEventsCalendarIds: [String] = []
+    var listEventsWindows: [(calendarId: String, from: Date, to: Date)] = []
     var createEventCalendarIds: [String] = []
     var createdEvents: [GoogleCalendarAPI.Event] = []
     var deletedEventIds: [(calendarId: String, eventId: String)] = []
@@ -54,8 +59,12 @@ class MockGoogleCalendarAPI: GoogleCalendarAPIProtocol {
     func listEvents(calendarId: String, from: Date, to: Date) async throws -> [GoogleCalendarAPI.Event] {
         listEventsCalled = true
         listEventsCalendarIds.append(calendarId)
+        listEventsWindows.append((calendarId: calendarId, from: from, to: to))
 
-        if let error = listEventsError {
+        if let failOnCall = listEventsErrorOnCall, listEventsCalendarIds.count == failOnCall {
+            throw listEventsError ?? MockNetworkError.temporaryFailure
+        }
+        if listEventsErrorOnCall == nil, let error = listEventsError {
             throw error
         }
 
@@ -152,6 +161,7 @@ class MockGoogleCalendarAPI: GoogleCalendarAPIProtocol {
 
         listCalendarsError = nil
         listEventsError = nil
+        listEventsErrorOnCall = nil
         createCalendarError = nil
         createEventError = nil
         moveEventError = nil
@@ -168,6 +178,7 @@ class MockGoogleCalendarAPI: GoogleCalendarAPIProtocol {
         deleteEventCalled = false
 
         listEventsCalendarIds = []
+        listEventsWindows = []
         createEventCalendarIds = []
         createdEvents = []
         deletedEventIds = []
