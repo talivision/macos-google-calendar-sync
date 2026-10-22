@@ -84,6 +84,7 @@ class SyncManager {
     private(set) var syncAllGoogleCalendars: Bool = true
     private(set) var googleCalendars: [GoogleCalendarAPI.Calendar] = []
     private(set) var googleAuthNeedsReconnect: Bool = false
+    private(set) var lastSuccessfulSyncAt: Date?
 
     // Dedicated sync destination calendars
     private var icloudSyncCalendar: (any CalendarProtocol)?  // "Google Sync" in iCloud
@@ -142,6 +143,19 @@ class SyncManager {
 
         loadSyncState()
         loadSettings()
+
+        // GoogleAuthManager deletes stored tokens when Google reports
+        // invalid_grant, and the reconnect flag itself is in-memory only. A
+        // known Google sync calendar with no tokens therefore means a revoked
+        // grant from a previous run, not a fresh install.
+        if !self.googleAuth.isAuthenticated && googleSyncCalendarId != nil {
+            markGoogleAuthNeedsReconnect()
+        }
+    }
+
+    /// True once Google has been connected at least once.
+    var wasGoogleEverConnected: Bool {
+        googleSyncCalendarId != nil
     }
 
     // MARK: - Configuration State
@@ -668,6 +682,8 @@ class SyncManager {
 
             saveSyncState()
             logDebug("[Sync] Saved sync state (\(syncedEvents.managedMirrors.count) managed mirrors)")
+            lastSuccessfulSyncAt = Date()
+            saveSettings()
             logInfo("[Sync] Complete: \(result.icloudToGoogle) to Google, \(result.googleToICloud) to iCloud, \(result.deletedFromGoogle) deleted from Google, \(result.deletedFromICloud) deleted from iCloud")
             return .success(result)
         } catch {
@@ -1018,6 +1034,7 @@ class SyncManager {
         }
 
         googleSyncCalendarId = settings.googleSyncCalendarId
+        lastSuccessfulSyncAt = settings.lastSuccessfulSyncAt
     }
 
     private func saveSettings() {
@@ -1031,6 +1048,7 @@ class SyncManager {
         settings.googleSyncCalendarId = googleSyncCalendarId
         settings.syncInterval = syncInterval
         settings.autoSyncEnabled = autoSyncEnabled
+        settings.lastSuccessfulSyncAt = lastSuccessfulSyncAt
         SettingsPersistence.save(settings, to: settingsFile)
     }
 

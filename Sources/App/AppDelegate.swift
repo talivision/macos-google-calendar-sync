@@ -7,6 +7,7 @@ import CalendarSyncCore
 
 class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private static let reconnectNotificationId = "google-reconnect"
+    private static let staleSyncReminderId = "stale-sync-reminder"
     private var pendingReconnectNotification: Bool = false
 
     private var statusItem: NSStatusItem!
@@ -74,6 +75,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             _ = await syncManager.requestCalendarAccess()
             await MainActor.run {
                 updateStatus()
+                armStaleSyncReminder()
                 // Start auto-sync timer if enabled and configured
                 if syncManager.autoSyncEnabled && syncManager.isConfigured {
                     startAutoSync()
@@ -260,6 +262,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         center.removeDeliveredNotifications(withIdentifiers: [Self.reconnectNotificationId])
     }
 
+    /// Dead man's switch: schedules a system notification that repeats daily,
+    /// starting 24h after the last successful sync. Every successful sync
+    /// re-arms it, so it only fires once syncing has stopped for a day, for
+    /// whatever reason (revoked auth, network, app quit or crashed). macOS
+    /// delivers it even when the app isn't running.
+    private func armStaleSyncReminder() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.staleSyncReminderId])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.staleSyncReminderId])
+        guard syncManager.wasGoogleEverConnected, syncManager.autoSyncEnabled else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = "Calendar Sync Disconnected"
+        if let lastSync = syncManager.lastSuccessfulSyncAt {
+            let formatter = DateFormatter()
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .short
+            content.body = "No successful sync since \(formatter.string(from: lastSync)). Click to fix."
+        } else {
+            content.body = "No successful sync in over a day. Click to fix."
+        }
+        content.sound = .default
+
+        let anchor = syncManager.lastSuccessfulSyncAt ?? Date()
+        let fireTime = Calendar.current.dateComponents([.hour, .minute, .second], from: anchor)
+        let request = UNNotificationRequest(
+            identifier: Self.staleSyncReminderId,
+            content: content,
+            trigger: UNCalendarNotificationTrigger(dateMatching: fireTime, repeats: true)
+        )
+        center.add(request) { error in
+            if let error = error {
+                DispatchQueue.main.async {
+                    logDebug("Failed to schedule stale sync reminder: \(error)")
+                }
+            }
+        }
+    }
+
     // MARK: - UNUserNotificationCenterDelegate
 
     func userNotificationCenter(
@@ -276,11 +317,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        if response.notification.request.identifier == Self.reconnectNotificationId {
+        switch response.notification.request.identifier {
+        case Self.reconnectNotificationId:
             DispatchQueue.main.async { [weak self] in
                 NSApp.activate(ignoringOtherApps: true)
                 self?.connectGoogle()
             }
+        case Self.staleSyncReminderId:
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                if self.syncManager.hasGoogleAuth {
+                    self.syncNow()
+                } else {
+                    self.connectGoogle()
+                }
+            }
+        default:
+            break
         }
         completionHandler()
     }
@@ -575,6 +629,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         autoSyncMenuItem.state = .on
         syncTimer?.invalidate()
         syncTimer = nil
+        armStaleSyncReminder()
         runSync(triggeredByAutoSync: true)
     }
 
@@ -583,6 +638,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         syncTimer = nil
         syncManager.setAutoSyncEnabled(false)
         autoSyncMenuItem.state = .off
+        armStaleSyncReminder()
     }
 
     private func scheduleNextAutoSync() {
@@ -621,6 +677,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 switch result {
                 case .success:
                     clearErrorState()
+                    armStaleSyncReminder()
                 case .failure(let error):
                     if syncManager.googleAuthNeedsReconnect {
                         showGoogleReconnectPrompt()

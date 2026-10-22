@@ -11,6 +11,7 @@ public struct AppSettings: Codable, Equatable {
     public var allGoogleCalendarIds: [String] = []
     public var icloudSyncCalendarId: String?
     public var googleSyncCalendarId: String?
+    public var lastSuccessfulSyncAt: Date?
 
     // Migration support for old field name
     public var googleDestinationCalendarId: String?
@@ -29,6 +30,7 @@ public struct AppSettings: Codable, Equatable {
         allGoogleCalendarIds = try container.decodeIfPresent([String].self, forKey: .allGoogleCalendarIds) ?? []
         icloudSyncCalendarId = try container.decodeIfPresent(String.self, forKey: .icloudSyncCalendarId)
         googleSyncCalendarId = try container.decodeIfPresent(String.self, forKey: .googleSyncCalendarId)
+        lastSuccessfulSyncAt = try container.decodeIfPresent(Date.self, forKey: .lastSuccessfulSyncAt)
         googleDestinationCalendarId = try container.decodeIfPresent(String.self, forKey: .googleDestinationCalendarId)
     }
 
@@ -36,6 +38,7 @@ public struct AppSettings: Codable, Equatable {
         case syncInterval, autoSyncEnabled, syncAllICloudCalendars, syncAllGoogleCalendars
         case selectedICloudCalendarIds, selectedGoogleCalendarIds, allGoogleCalendarIds
         case icloudSyncCalendarId, googleSyncCalendarId, googleDestinationCalendarId
+        case lastSuccessfulSyncAt
     }
 
     /// Migrates old settings format to new format

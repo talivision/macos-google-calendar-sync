@@ -76,6 +76,20 @@ struct SettingsTests {
         #expect(loaded.syncAllGoogleCalendars == settings.syncAllGoogleCalendars)
     }
 
+    @Test("Last successful sync time survives save and load")
+    func lastSuccessfulSyncAtRoundtrips() {
+        let testFile = makeTestFile()
+        defer { cleanup(testFile) }
+
+        var settings = AppSettings()
+        #expect(settings.lastSuccessfulSyncAt == nil)
+        settings.lastSuccessfulSyncAt = Date(timeIntervalSince1970: 1_786_000_000)
+        SettingsPersistence.save(settings, to: testFile)
+
+        let loaded = SettingsPersistence.load(from: testFile)
+        #expect(loaded.lastSuccessfulSyncAt == settings.lastSuccessfulSyncAt)
+    }
+
     @Test("Save and load custom settings")
     func saveAndLoadCustomSettings() {
         let testFile = makeTestFile()

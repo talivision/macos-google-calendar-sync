@@ -817,4 +817,52 @@ struct SyncManagerTests {
         #expect(deleted == 0)
         #expect(manager.orphanedGoogleEvents.map(\.id) == ["g-unmanaged"])
     }
+
+    @Test("Launch with known sync calendar but no tokens restores reconnect state")
+    func launchWithKnownSyncCalendarButNoTokensRestoresReconnectState() {
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        var settings = AppSettings()
+        settings.googleSyncCalendarId = "g-sync"
+        settings.allGoogleCalendarIds = ["g-primary"]
+        SettingsPersistence.save(settings, to: settingsFile)
+
+        // Tokens were wiped by an invalid_grant in a previous run.
+        let mockAuth = MockGoogleAuthManager()
+        mockAuth.mockIsAuthenticated = false
+
+        let manager = SyncManager(
+            calendarStore: MockCalendarStore(),
+            googleAuth: mockAuth,
+            googleAPI: MockGoogleCalendarAPI(),
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        #expect(manager.googleAuthNeedsReconnect)
+        #expect(manager.wasGoogleEverConnected)
+    }
+
+    @Test("Fresh install without tokens is not treated as a reconnect")
+    func freshInstallWithoutTokensIsNotTreatedAsReconnect() {
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let mockAuth = MockGoogleAuthManager()
+        mockAuth.mockIsAuthenticated = false
+
+        let manager = SyncManager(
+            calendarStore: MockCalendarStore(),
+            googleAuth: mockAuth,
+            googleAPI: MockGoogleCalendarAPI(),
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        #expect(!manager.googleAuthNeedsReconnect)
+        #expect(!manager.wasGoogleEverConnected)
+    }
 }
