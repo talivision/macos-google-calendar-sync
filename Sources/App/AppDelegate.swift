@@ -681,6 +681,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 case .failure(let error):
                     if syncManager.googleAuthNeedsReconnect {
                         showGoogleReconnectPrompt()
+                    } else if syncManager.isConnectivityFailure(error) {
+                        // Offline or waking from sleep: not an error. The next
+                        // auto-sync retries, and the stale-sync reminder covers
+                        // a prolonged outage.
+                        logInfo("[Sync] Google unreachable, will retry: \(error.localizedDescription)")
+                        lastSyncItem.title = "Couldn't reach Google"
                     } else {
                         showAlert(title: "Sync Failed", message: error.localizedDescription)
                     }

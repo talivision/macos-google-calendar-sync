@@ -4,9 +4,12 @@ import Foundation
 enum TokenValidationResult: Equatable {
     /// A usable access token is available.
     case valid
-    /// The token could not be refreshed for a transient reason (e.g. no
-    /// network). Stored credentials are still intact — retry later.
+    /// Google couldn't be reached to refresh the token (e.g. no network).
+    /// Stored credentials are still intact — retry later.
     case transientFailure
+    /// Google answered the refresh with an error other than a revoked grant
+    /// (e.g. server error, invalid client). Stored credentials are kept.
+    case refreshRejected
     /// Google rejected the stored grant (or none exists). The user must
     /// reconnect via the OAuth flow.
     case authRevoked

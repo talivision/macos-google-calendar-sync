@@ -69,18 +69,27 @@ public enum RetryUtility {
             return retryableStatusCodes.contains(httpError.statusCode) || isGoogleRateLimitError(httpError)
         }
 
-        // Check for URLError network issues that are worth retrying
-        if let urlError = error as? URLError {
-            switch urlError.code {
-            case .timedOut, .networkConnectionLost, .notConnectedToInternet,
-                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
-                return true
-            default:
-                return false
-            }
-        }
+        return isConnectivityError(error)
+    }
 
-        return false
+    /// True when the request never got an answer from the server (offline,
+    /// connection dropped, DNS/host unreachable, timeout). Any response from
+    /// the server, including a rejection, is not a connectivity error.
+    public static func isConnectivityError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .networkConnectionLost, .notConnectedToInternet,
+             .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+             .dataNotAllowed, .internationalRoamingOff:
+            return true
+        // A captive portal intercepts TLS, so Google itself was never reached.
+        case .secureConnectionFailed, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateHasBadDate,
+             .serverCertificateNotYetValid:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Execute an async operation with retry logic

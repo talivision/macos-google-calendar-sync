@@ -865,4 +865,29 @@ struct SyncManagerTests {
         #expect(!manager.googleAuthNeedsReconnect)
         #expect(!manager.wasGoogleEverConnected)
     }
+
+    @Test("Only failing to reach Google counts as a connectivity failure")
+    func onlyUnreachableGoogleIsConnectivityFailure() {
+        let syncStateFile = makeTempFileURL("sync_state.json")
+        let settingsFile = syncStateFile.deletingLastPathComponent().appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: syncStateFile.deletingLastPathComponent()) }
+
+        let manager = SyncManager(
+            calendarStore: MockCalendarStore(),
+            googleAuth: MockGoogleAuthManager(),
+            googleAPI: MockGoogleCalendarAPI(),
+            syncStateFile: syncStateFile,
+            settingsFile: settingsFile
+        )
+
+        // Laptop woke from sleep before the network came back.
+        #expect(manager.isConnectivityFailure(GoogleCalendarAPI.APIError.tokenRefreshFailed))
+        #expect(manager.isConnectivityFailure(URLError(.networkConnectionLost)))
+
+        // Google answered and said no.
+        #expect(!manager.isConnectivityFailure(GoogleCalendarAPI.APIError.tokenRefreshRejected))
+        #expect(!manager.isConnectivityFailure(GoogleCalendarAPI.APIError.notAuthenticated))
+        #expect(!manager.isConnectivityFailure(HTTPError(statusCode: 403, message: "Forbidden")))
+        #expect(!manager.isConnectivityFailure(HTTPError(statusCode: 500, message: "Backend Error")))
+    }
 }

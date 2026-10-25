@@ -86,7 +86,7 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
                 // Google is unreachable; a browser OAuth flow would fail too.
                 // Keep the stored tokens and let the caller retry later.
                 return .transientFailure
-            case .revoked:
+            case .revoked, .rejected:
                 break  // Fall through to a fresh OAuth flow
             }
         }
@@ -178,9 +178,12 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
 
     private enum RefreshOutcome {
         case refreshed
-        /// Refresh could not complete (network failure, server error). The
-        /// stored refresh token is still assumed good.
+        /// Google couldn't be reached. The stored refresh token is still
+        /// assumed good.
         case transientFailure
+        /// Google answered with an error other than invalid_grant (e.g. 5xx,
+        /// invalid_client, unparseable body). The refresh token is kept.
+        case rejected
         /// Google explicitly rejected the refresh token (invalid_grant), or
         /// there is no refresh token to use.
         case revoked
@@ -221,7 +224,7 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
                 resetAuthentication()
                 return .revoked
             }
-            return .transientFailure
+            return RetryUtility.isConnectivityError(error) ? .transientFailure : .rejected
         }
     }
 
@@ -230,18 +233,19 @@ class GoogleAuthManager: GoogleAuthManagerProtocol {
         if let expiry = tokenExpiry, Date().addingTimeInterval(300) < expiry, accessToken != nil {
             return .valid
         }
-        switch await refreshAccessToken() {
+        let outcome = await refreshAccessToken()
+        switch outcome {
         case .refreshed:
             return .valid
         case .revoked:
             return .authRevoked
-        case .transientFailure:
-            // The proactive refresh failed (likely offline), but the current
-            // token may still be usable — don't fail the request over it.
+        case .transientFailure, .rejected:
+            // The proactive refresh failed, but the current token may still
+            // be usable — don't fail the request over it.
             if let expiry = tokenExpiry, Date() < expiry, accessToken != nil {
                 return .valid
             }
-            return .transientFailure
+            return outcome == .transientFailure ? .transientFailure : .refreshRejected
         }
     }
 

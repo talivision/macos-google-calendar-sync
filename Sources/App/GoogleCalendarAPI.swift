@@ -79,9 +79,10 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
     // MARK: - API Methods
 
     /// Returns a usable access token, refreshing if needed.
-    /// - Throws: `APIError.tokenRefreshFailed` when the token couldn't be
-    ///   refreshed for a transient reason (e.g. offline) — credentials are
-    ///   still intact. `APIError.notAuthenticated` only when the stored grant
+    /// - Throws: `APIError.tokenRefreshFailed` when Google couldn't be reached
+    ///   to refresh the token (e.g. offline) — credentials are still intact.
+    ///   `APIError.tokenRefreshRejected` when Google answered the refresh with
+    ///   an error other than a revoked grant. `APIError.notAuthenticated` only when the stored grant
     ///   is revoked or missing, i.e. the user must reconnect.
     private func validAccessToken() async throws -> String {
         switch await authManager.ensureValidToken() {
@@ -92,6 +93,8 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
             return token
         case .transientFailure:
             throw APIError.tokenRefreshFailed
+        case .refreshRejected:
+            throw APIError.tokenRefreshRejected
         case .authRevoked:
             throw APIError.notAuthenticated
         }
@@ -248,6 +251,7 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
     enum APIError: LocalizedError {
         case notAuthenticated
         case tokenRefreshFailed
+        case tokenRefreshRejected
         case noPrimaryCalendar
         case invalidResponse
         case httpError(statusCode: Int, message: String)
@@ -258,6 +262,8 @@ class GoogleCalendarAPI: GoogleCalendarAPIProtocol {
                 return "Not authenticated with Google"
             case .tokenRefreshFailed:
                 return "Could not refresh Google access token — check your network connection"
+            case .tokenRefreshRejected:
+                return "Google rejected the access token refresh — check the logs for details"
             case .noPrimaryCalendar:
                 return "No primary calendar found"
             case .invalidResponse:

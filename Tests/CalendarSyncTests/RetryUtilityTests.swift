@@ -1,4 +1,5 @@
 import Testing
+import Foundation
 @testable import CalendarSyncCore
 
 @Suite("Retry Utility Tests")
@@ -18,5 +19,19 @@ struct RetryUtilityTests {
     func generic403IsNotRetryable() {
         let error = HTTPError(statusCode: 403, message: "Forbidden")
         #expect(!RetryUtility.isRetryable(error))
+    }
+
+    @Test("Failing to reach the server is a connectivity error")
+    func unreachableIsConnectivityError() {
+        #expect(RetryUtility.isConnectivityError(URLError(.networkConnectionLost)))
+        #expect(RetryUtility.isConnectivityError(URLError(.notConnectedToInternet)))
+        #expect(RetryUtility.isConnectivityError(URLError(.secureConnectionFailed)))
+    }
+
+    @Test("A server response is never a connectivity error")
+    func serverResponseIsNotConnectivityError() {
+        #expect(!RetryUtility.isConnectivityError(HTTPError(statusCode: 400, message: "invalid_client")))
+        #expect(!RetryUtility.isConnectivityError(HTTPError(statusCode: 503, message: "Unavailable")))
+        #expect(!RetryUtility.isConnectivityError(URLError(.badServerResponse)))
     }
 }

@@ -288,7 +288,7 @@ class SyncManager {
                     markGoogleAuthNeedsReconnect()
                     return .needsReconnect
                 }
-                if isTransientNetworkError(error) {
+                if isConnectivityFailure(error) {
                     return .networkUnavailable
                 }
                 return .failed
@@ -743,11 +743,15 @@ class SyncManager {
         googleAuthNeedsReconnect = true
     }
 
-    private func isTransientNetworkError(_ error: Error) -> Bool {
+    /// True when Google couldn't be reached at all, as opposed to Google
+    /// answering with an error. Not being able to connect is expected (asleep,
+    /// offline) and is retried silently; a response that rejects the request
+    /// is a real failure.
+    func isConnectivityFailure(_ error: Error) -> Bool {
         if let apiError = error as? GoogleCalendarAPI.APIError, case .tokenRefreshFailed = apiError {
             return true
         }
-        return error is URLError
+        return RetryUtility.isConnectivityError(error)
     }
 
     private func isGoogleAuthError(_ error: Error) -> Bool {
