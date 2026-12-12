@@ -214,7 +214,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
             if !syncManager.icloudCalendarsConfigured { missing.append("iCloud calendar") }
             statusMenuItem.title = "Status: Need \(missing.joined(separator: " & "))"
             if let button = statusItem.button {
-                button.image = NSImage(systemSymbolName: "calendar.badge.exclamationmark", accessibilityDescription: "Calendar Sync - Setup Needed")
+                button.image = NSImage(systemSymbolName: "exclamationmark.circle.fill", accessibilityDescription: "Calendar Sync - Setup Needed")
             }
         }
 
